@@ -1,7 +1,9 @@
 import { CronJob } from "cron";
+import type { SQL } from "bun";
 import { Client, User } from "discord.js";
 import PocketBase, { RecordModel } from "pocketbase";
 import type { AccountStore } from "./AccountManagement/store.js";
+import { isMemeMessage, uploadMemes } from "./BricktokMemes.js";
 import { resendStatement, SourceKeyReusedError, type MailSender, type RewardMail } from "./utils/SneakyMail.js";
 
 type SettingsRecord = RecordModel & {
@@ -32,9 +34,10 @@ const RAWB_USER_ID = "90956966947467264";
 
 /**
  * Accounts come from SneakyUserMeta's tables (`accounts`) and mail goes to SneakyMail's (`mail`); the reminder
- * timestamp is still PocketBase's.
+ * timestamp is still PocketBase's. In the memes channel the red gem also puts the message's images on Bricktok
+ * (`memes`, see BricktokMemes).
  */
-export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null) {
+export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null, memes: SQL | null) {
 	new CronJob("0 0 18 * * *", async () => {
 		const lastTimestampRecord = await db
 			.collection("settings")
@@ -69,8 +72,19 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 		if (!reaction.message.author) return;
 
 		switch (reaction.emoji.identifier) {
-			case "robRedGem:631970752576487463":
-				return awardDragoncoins(db, accounts, mail, reaction.message.author, reaction.message.id);
+			case "robRedGem:631970752576487463": {
+				const message = reaction.message;
+				const storeMemes = async () => {
+					if (!isMemeMessage(message)) return;
+					try {
+						await uploadMemes(memes, message.partial ? await message.fetch() : message);
+					} catch (error) {
+						console.error(`BricktokMemes: message ${message.id}: fetching the message failed`, error);
+					}
+				};
+				await Promise.all([awardDragoncoins(db, accounts, mail, reaction.message.author, message.id), storeMemes()]);
+				return;
+			}
 		}
 	});
 }

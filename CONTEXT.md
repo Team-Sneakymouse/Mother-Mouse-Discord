@@ -15,3 +15,7 @@ _Avoid_: Discord message, direct message
 **Player**:
 A person who may own multiple game accounts. Player identity does not collapse account-level reward eligibility.
 _Avoid_: Account
+
+**Bricktok meme**:
+An image on Bricktok, the in-game phone's meme feed, stored as a row of `sneakymobile.memes`. Rawb's red gem in the memes channel approves a message's images as Bricktok memes.
+_Avoid_: Meme upload, starboard
