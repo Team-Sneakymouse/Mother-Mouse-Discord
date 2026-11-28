@@ -17,7 +17,6 @@ const MAX_REDIRECTS = 3;
 const DOWNLOAD_TIMEOUT_MS = 20_000;
 
 export type ContentType = "image/png" | "image/jpeg" | "image/gif";
-const EXTENSIONS: Record<ContentType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif" };
 
 /** An image as found on the message, before it is downloaded. */
 export type MemeSource = { url: string; name: string | null; kind: "attachment" | "link"; index: number };
@@ -65,13 +64,22 @@ export function memeFolder(username: string, userId: string): string {
 	return folder;
 }
 
-/** A file name without its extension, safe for a path; null when nothing is left. */
-function baseName(name: string): string | null {
-	const base = name
-		.replace(/\.[^.]*$/, "")
-		.replace(/[^A-Za-z0-9_-]+/g, "_")
-		.replace(/^_+|_+$/g, "");
-	return base === "" ? null : base;
+/** Extensions each stored type may keep; the first is used when the name has none of them. */
+const KEPT_EXTENSIONS: Record<ContentType, string[]> = { "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/gif": ["gif"] };
+
+/**
+ * A file name split into a path-safe base and the extension for `contentType`. Like the hand backfill of 2026-11:
+ * every character outside `A-Za-z0-9._-` becomes `_` and the extension is lowercased; it is kept when it matches the
+ * stored type (`.JPEG` stays `.jpeg`), otherwise replaced (`.webp` stored as PNG becomes `.png`). Null base when
+ * nothing but dots is left.
+ */
+function safeName(name: string, contentType: ContentType): { base: string | null; ext: string } {
+	const dot = name.lastIndexOf(".");
+	const given = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+	const kept = KEPT_EXTENSIONS[contentType];
+	const ext = kept.includes(given) ? given : kept[0];
+	const base = (dot > 0 ? name.slice(0, dot) : name).replace(/[^A-Za-z0-9._-]/g, "_");
+	return { base: /^\.*$/.test(base) ? null : base, ext };
 }
 
 /** The last segment of a link's path, decoded; null when it has none. */
@@ -92,11 +100,11 @@ function nameFromUrl(url: string): string | null {
 export function memePath(folder: string, messageId: string, source: MemeSource, contentType: ContentType): string {
 	const fallback = `${source.kind === "link" ? "link" : "image"}_${source.index}`;
 	const name = source.kind === "link" ? nameFromUrl(source.url) : source.name;
-	const ext = EXTENSIONS[contentType];
+	const { base, ext } = safeName(name ?? "", contentType);
 	const prefix = `${folder}/${messageId}_`;
 	const room = MAX_PATH_LENGTH - prefix.length - ext.length - 1;
-	const base = ((name && baseName(name)) || fallback).slice(0, room);
-	return `${prefix}${base}.${ext}`;
+	// The table refuses `..` anywhere in a path.
+	return `${prefix}${(base ?? fallback).slice(0, room)}.${ext}`.replace(/\.{2,}/g, ".");
 }
 
 /** The http(s) links in a message's text, in order, once each. `<...>` (no embed) and trailing punctuation are dropped. */

@@ -96,18 +96,20 @@ test("a folder never starts with _ or ., is never admin, and keeps only safe cha
 const attachment = (name: string | null, index = 1): MemeSource => ({ url: "https://cdn.discordapp.com/x", name, kind: "attachment", index });
 const link = (url: string, index = 1): MemeSource => ({ url, name: null, kind: "link", index });
 
-test("a path is <folder>/<message id>_<name> with the stored type's extension", () => {
+test("a path is <folder>/<message id>_<name>, sanitised like the hand backfill, with an extension of the stored type", () => {
 	assert.equal(memePath("achaka_", "9", attachment("funny cat.PNG"), "image/png"), "achaka_/9_funny_cat.png");
 	assert.equal(memePath("achaka_", "9", attachment("sticker.webp"), "image/png"), "achaka_/9_sticker.png");
-	assert.equal(memePath("achaka_", "9", attachment("photo.jpeg"), "image/jpeg"), "achaka_/9_photo.jpg");
-	assert.equal(memePath("achaka_", "9", attachment("a..b.gif"), "image/gif"), "achaka_/9_a_b.gif");
+	assert.equal(memePath("achaka_", "9", attachment("photo.JPEG"), "image/jpeg"), "achaka_/9_photo.jpeg");
+	assert.equal(memePath("achaka_", "9", attachment("Screenshot 2026-11-27 at 10.15.png"), "image/png"), "achaka_/9_Screenshot_2026-11-27_at_10.15.png");
+	assert.equal(memePath("achaka_", "9", attachment("_x_.jpg"), "image/png"), "achaka_/9__x_.png");
+	assert.equal(memePath("achaka_", "9", attachment("a..b.gif"), "image/gif"), "achaka_/9_a.b.gif");
 	assert.equal(memePath("achaka_", "9", attachment("...", 3), "image/png"), "achaka_/9_image_3.png");
 });
 
 test("a link's name comes from its URL path, else link_<n>", () => {
 	assert.equal(memePath("f", "9", link("https://i.imgur.com/AbC%20d.jpg?x=1"), "image/jpeg"), "f/9_AbC_d.jpg");
 	assert.equal(memePath("f", "9", link("https://example.com/", 2), "image/gif"), "f/9_link_2.gif");
-	assert.equal(memePath("f", "9", link("https://example.com/%E0%A4%A", 4), "image/png"), "f/9_E0_A4_A.png");
+	assert.equal(memePath("f", "9", link("https://example.com/%E0%A4%A", 4), "image/png"), "f/9__E0_A4_A.png");
 });
 
 test("a path fits the table's rules even for a very long name", () => {

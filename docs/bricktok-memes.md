@@ -22,15 +22,19 @@ writes to a dev one.
 - **Row:** `status = 'approved'`, `reviewed_by = 'rawb'`, `reviewed_at = now()` (the reaction is the approval),
   `submitted_by` = the author's Discord username, `creator` and `caption` NULL (Bricktok then shows a random creator
   and random tags). Removing the reaction changes nothing; reject or delete a meme in the table.
-- **Path:** `<folder>/<message id>_<name>.<ext>`, with the extension of the stored type (`sticker.webp` is stored as
-  `…_sticker.png`).
+- **Path:** `<folder>/<message id>_<name>.<ext>`, sanitised the same way as the hand backfill of the earlier
+  red-gemmed memes (2026-11), so both kinds of path look alike.
   - The folder is the author's Discord username with anything but letters, digits, `_`, `-` and `.` replaced by
     `_`, `..` collapsed and leading `_` and `.` removed (SneakyMobile skips such folders): `_achaka_` becomes
     `achaka_`. `admin` (any case) becomes `admin-user`, since `admin/` is hidden from the feed. A name with nothing
     left becomes `discord-<user id>`.
-  - The name is the attachment's file name, or for a link the last segment of its URL path, reduced to letters,
-    digits, `_` and `-`. Without one it is `image_<n>` or `link_<n>` (the n-th attachment or link). Two images that
-    end up with the same path get `_2`, `_3`, … The path stays within the table's 300 characters.
+  - The name is the attachment's file name, or for a link the last segment of its URL path (URL-decoded), with every
+    character outside `A-Za-z0-9._-` replaced by `_` and `..` collapsed (the table refuses it). Without one it is
+    `image_<n>` or `link_<n>` (the n-th attachment or link).
+  - The extension is lowercased and kept when it matches the stored type (`.JPEG` stays `.jpeg`), otherwise it is the
+    type's own (`sticker.webp` is stored as `…_sticker.png`).
+  - Two images of one message that end up with the same path get `_2`, `_3`, … The path stays within the table's
+    300 characters.
 - **Duplicates:** an image whose sha256 is already in the table, under any path, is not stored again, and an existing
   path is never overwritten (`ON CONFLICT (path) DO NOTHING`). Rawb reacting again, or Discord delivering the reaction
   twice, stores nothing new.
