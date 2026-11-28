@@ -49,8 +49,9 @@ writes to a dev one.
 
 ## Feedback
 
-The bot adds its own **robRedGem** reaction next to Rawb's when at least one image went in, or when every image was
-on Bricktok already: two red gems on a message mean its memes are in. When an image failed and none went in, the bot
+The bot reacts **robRedGem** too, on top of Rawb's, when at least one image went in, or when every image was on
+Bricktok already. Discord counts both on the one reaction, so a red gem showing **2** means the message's memes are
+in. When an image failed and none went in, the bot
 adds nothing. Failures are a download error, over 8 MiB, a WebP that wouldn't
 convert, a failed insert, or the image's path already holding a different image (a link that now serves another
 picture). The log says why for each image (`BricktokMemes: message <id>: link 2 https://host/path: …`); a failed

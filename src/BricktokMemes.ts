@@ -319,8 +319,9 @@ export async function insertMeme(sql: SQL, meme: Meme, submittedBy: string): Pro
 type MemeMessage = Pick<Message, "id" | "attachments" | "content" | "react"> & { author: { id: string; username: string } };
 
 /**
- * Puts the images of `message` on Bricktok and adds its own red gem when at least one went in, or when every image was there
- * already. Links that aren't images are ignored; every skipped image is logged. Never rejects: it runs in a Discord listener.
+ * Puts the images of `message` on Bricktok and adds the bot's red gem to Rawb's (the count goes to 2) when at least one
+ * went in, or when every image was there already. Links that aren't images are ignored; every skipped image is logged.
+ * Never rejects: it runs in a Discord listener.
  */
 export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, download: Download = guardedDownload()): Promise<void> {
 	const what = `BricktokMemes: message ${message.id}`;
