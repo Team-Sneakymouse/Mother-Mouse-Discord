@@ -7,6 +7,7 @@ import {
 	isPublicAddress,
 	linksIn,
 	MAX_IMAGE_BYTES,
+	RED_GEM,
 	memeFolder,
 	memePath,
 	memeSources,
@@ -261,7 +262,7 @@ test("a download follows public redirects and stops at 8 MiB", async () => {
 
 // Bricktok storage
 
-test("a red-gemmed message's images go in approved by rawb, submitted by the author, and get a ✅", async () => {
+test("a red-gemmed message's images go in approved by rawb, submitted by the author, and the bot adds its red gem", async () => {
 	const { sql, rows } = fakeMemesSql();
 	const { message: m, reactions } = message({
 		content: "lol https://i.imgur.com/cat.gif https://tenor.com/view/dance",
@@ -285,7 +286,7 @@ test("a red-gemmed message's images go in approved by rawb, submitted by the aut
 			["achaka_/1550000000000000001_cat.gif", "image/gif", sha(GIF), "_achaka_"],
 		],
 	);
-	assert.deepEqual(reactions, ["✅"]);
+	assert.deepEqual(reactions, [RED_GEM]);
 });
 
 test("two images whose names map to one path both go in", async () => {
@@ -304,7 +305,7 @@ test("two images whose names map to one path both go in", async () => {
 	);
 });
 
-test("reacting again stores nothing new and still gets a ✅", async () => {
+test("reacting again stores nothing new and still gets the bot's red gem", async () => {
 	const { sql, rows } = fakeMemesSql();
 	const files = { "https://cdn.discordapp.com/a/one.png": PNG };
 	const att = [{ url: "https://cdn.discordapp.com/a/one.png", name: "one.png", contentType: "image/png" }];
@@ -312,7 +313,7 @@ test("reacting again stores nothing new and still gets a ✅", async () => {
 	const again = message({ attachments: att });
 	await quietly(() => storeBricktokMemes(sql, again.message, downloads(files)));
 	assert.equal(rows.length, 1);
-	assert.deepEqual(again.reactions, ["✅"]);
+	assert.deepEqual(again.reactions, [RED_GEM]);
 });
 
 test("an image already on Bricktok under another path is not stored again", async () => {
@@ -320,11 +321,11 @@ test("an image already on Bricktok under another path is not stored again", asyn
 	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
 	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.equal(rows.length, 1);
-	assert.deepEqual(reactions, ["✅"]);
+	assert.deepEqual(reactions, [RED_GEM]);
 	assert.ok(logs.some((l) => l.includes("already on Bricktok")));
 });
 
-test("a known image next to one that failed gets no ✅", async () => {
+test("a known image next to one that failed gets no red gem from the bot", async () => {
 	const { sql } = fakeMemesSql([{ path: "cats/old.png", image: PNG, contentType: "image/png", sha256: sha(PNG), submittedBy: "import" }]);
 	const { message: m, reactions } = message({ content: "https://x.example/new.png https://x.example/broken.png" });
 	const { logs } = await quietly(() =>
@@ -334,7 +335,7 @@ test("a known image next to one that failed gets no ✅", async () => {
 	assert.ok(logs.some((l) => l.includes("skipped link 2 https://x.example/broken.png: the download failed: the link answered 500")));
 });
 
-test("a message with only non-image links stores nothing and gets no ✅", async () => {
+test("a message with only non-image links stores nothing and gets no red gem from the bot", async () => {
 	const { sql, rows } = fakeMemesSql();
 	const { message: m, reactions } = message({ content: "https://tenor.com/view/dance" });
 	await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://tenor.com/view/dance": HTML })));
@@ -354,19 +355,19 @@ test("a database failure is logged, not thrown", async () => {
 	);
 });
 
-test("a failed ✅ and a missing database are logged, not thrown", async () => {
+test("a failed red gem and a missing database are logged, not thrown", async () => {
 	const { sql } = fakeMemesSql();
 	const { message: m } = message({ content: "https://x.example/new.png" });
 	m.react = async () => {
 		throw new Error("Missing Permissions");
 	};
 	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
-	assert.ok(logs.some((l) => l.includes("reacting ✅ failed")));
+	assert.ok(logs.some((l) => l.includes("adding the bot's red gem failed")));
 	const none = await quietly(() => storeBricktokMemes(null, m, downloads({})));
 	assert.ok(none.logs.some((l) => l.includes("PGHOST unset")));
 });
 
-test("a path already holding a different image is a failure, not a ✅", async () => {
+test("a path already holding a different image is a failure, not a red gem", async () => {
 	const { sql, rows } = fakeMemesSql([
 		{ path: "achaka_/1550000000000000001_new.png", image: JPEG, contentType: "image/jpeg", sha256: sha(JPEG), submittedBy: "_achaka_" },
 	]);
@@ -406,7 +407,7 @@ test("the same reaction stored twice at once counts as already there, not as a p
 	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
 	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.equal(rows.length, 1);
-	assert.deepEqual(reactions, ["✅"]);
+	assert.deepEqual(reactions, [RED_GEM]);
 	assert.ok(logs.some((l) => l.includes("is already on Bricktok")));
 });
 

@@ -3,7 +3,7 @@ import type { SQL } from "bun";
 import { Client, User } from "discord.js";
 import PocketBase, { RecordModel } from "pocketbase";
 import type { AccountStore } from "./AccountManagement/store.js";
-import { isInMemesChannel, storeBricktokMemes } from "./BricktokMemes.js";
+import { isInMemesChannel, RED_GEM, storeBricktokMemes } from "./BricktokMemes.js";
 import { resendStatement, SourceKeyReusedError, type MailSender, type RewardMail } from "./utils/SneakyMail.js";
 
 type SettingsRecord = RecordModel & {
@@ -54,7 +54,7 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 			const rawb = await client.users.fetch(RAWB_USER_ID);
 			const rawbDm = rawb.dmChannel;
 			const msg = await rawbDm?.send("It has been over 5 days since the last <:robRedGem:631970752576487463> reaction.");
-			await msg?.react("robRedGem:631970752576487463");
+			await msg?.react(RED_GEM);
 		}
 	}).start();
 
@@ -72,7 +72,7 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 		if (!reaction.message.author) return;
 
 		switch (reaction.emoji.identifier) {
-			case "robRedGem:631970752576487463": {
+			case RED_GEM: {
 				const message = reaction.message;
 				const storeMemes = async () => {
 					if (!isInMemesChannel(message)) return;

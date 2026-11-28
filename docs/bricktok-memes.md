@@ -49,8 +49,9 @@ writes to a dev one.
 
 ## Feedback
 
-The bot reacts ✅ on the message when at least one image went in, or when every image was on Bricktok already. When
-an image failed and none went in, there is no ✅. Failures are a download error, over 8 MiB, a WebP that wouldn't
+The bot adds its own **robRedGem** reaction next to Rawb's when at least one image went in, or when every image was
+on Bricktok already: two red gems on a message mean its memes are in. When an image failed and none went in, the bot
+adds nothing. Failures are a download error, over 8 MiB, a WebP that wouldn't
 convert, a failed insert, or the image's path already holding a different image (a link that now serves another
 picture). The log says why for each image (`BricktokMemes: message <id>: link 2 https://host/path: …`); a failed
 insert goes to the error log with the path. Log lines name a URL by scheme, host and path only: its query and user
@@ -71,7 +72,9 @@ address between the check and the connection (DNS rebinding) can't reach a priva
 
 - The PostgreSQL role needs `SELECT` and `INSERT` on `sneakymobile.memes`.
 - The bot needs to see the channel, read its message history (for reactions on messages it hasn't cached) and add
-  reactions (for the ✅). A missing ✅ permission is logged; the memes are still stored.
+  reactions (for its red gem). A failed reaction is logged; the memes are still stored. robRedGem is a rawb.tv
+  emoji, so the bot can only use it while it is in that server (it already reacts with it in the five-day reminder
+  DM to Rawb). The bot's own red gem doesn't trigger anything: ReactionRewards only acts on Rawb's reactions.
 
 ## Rollback
 

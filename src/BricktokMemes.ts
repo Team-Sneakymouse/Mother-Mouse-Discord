@@ -11,6 +11,8 @@ import type { Message, PartialMessage } from "discord.js";
 
 /** The Discord channel whose red-gemmed images go to Bricktok. */
 export const MEME_CHANNEL_ID = "1548080815903350894";
+/** Rawb's red gem: his reaction approves a message's images, and the bot adds its own once they are on Bricktok. */
+export const RED_GEM = "robRedGem:631970752576487463";
 /** sneakymobile.memes refuses bigger images. */
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_PATH_LENGTH = 300;
@@ -317,7 +319,7 @@ export async function insertMeme(sql: SQL, meme: Meme, submittedBy: string): Pro
 type MemeMessage = Pick<Message, "id" | "attachments" | "content" | "react"> & { author: { id: string; username: string } };
 
 /**
- * Puts the images of `message` on Bricktok and reacts ✅ when at least one went in, or when every image was there
+ * Puts the images of `message` on Bricktok and adds its own red gem when at least one went in, or when every image was there
  * already. Links that aren't images are ignored; every skipped image is logged. Never rejects: it runs in a Discord listener.
  */
 export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, download: Download = guardedDownload()): Promise<void> {
@@ -370,7 +372,7 @@ export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, 
 			}
 		}
 		if (added > 0 || (known > 0 && failed === 0))
-			await message.react("✅").catch((error) => console.error(`${what}: memes stored, but reacting ✅ failed`, error));
+			await message.react(RED_GEM).catch((error) => console.error(`${what}: memes stored, but adding the bot's red gem failed`, error));
 	} catch (error) {
 		console.error(`${what}: storing the memes failed`, error);
 	}
