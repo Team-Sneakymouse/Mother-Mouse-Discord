@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
+import { checkServerIdentity, type PeerCertificate } from "node:tls";
 import type { SQL } from "bun";
 import type { Message, PartialMessage } from "discord.js";
 
@@ -17,6 +18,8 @@ const MAX_REDIRECTS = 3;
 const DOWNLOAD_TIMEOUT_MS = 20_000;
 
 export type ContentType = "image/png" | "image/jpeg" | "image/gif";
+/** Characters a folder or file name may not keep: everything outside `A-Za-z0-9._-` becomes `_`. */
+const UNSAFE_PATH_CHARS = /[^A-Za-z0-9._-]/g;
 
 /** An image as found on the message, before it is downloaded. */
 export type MemeSource = { url: string; name: string | null; kind: "attachment" | "link"; index: number };
@@ -61,7 +64,7 @@ export async function storableImage(bytes: Uint8Array): Promise<Prepared> {
  */
 export function memeFolder(username: string, userId: string): string {
 	let folder = username
-		.replace(/[^A-Za-z0-9_.-]/g, "_")
+		.replace(UNSAFE_PATH_CHARS, "_")
 		.replace(/\.{2,}/g, ".")
 		.replace(/^[_.]+/, "")
 		.slice(0, 64);
@@ -84,7 +87,7 @@ function safeName(name: string, contentType: ContentType): { base: string | null
 	const given = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 	const kept = KEPT_EXTENSIONS[contentType];
 	const ext = kept.includes(given) ? given : kept[0];
-	const base = (dot > 0 ? name.slice(0, dot) : name).replace(/[^A-Za-z0-9._-]/g, "_");
+	const base = (dot > 0 ? name.slice(0, dot) : name).replace(UNSAFE_PATH_CHARS, "_");
 	return { base: /^\.*$/.test(base) ? null : base, ext };
 }
 
@@ -115,15 +118,28 @@ export function memePath(folder: string, messageId: string, source: MemeSource, 
 	return `${prefix}${(base ?? fallback).slice(0, room)}${suffix}.${ext}`.replace(/\.{2,}/g, ".");
 }
 
+const CLOSERS: Record<string, string> = { "(": ")", "[": "]" };
+
 /**
- * The http(s) links in a message's text, in order, once each. A link in `<...>` (no embed) is taken as written; a bare
- * one loses trailing punctuation and Markdown (`**`, `_`, `~~`, `||`).
+ * The http(s) links in a message's text, in order, once each. A link in `<...>` (no embed) is taken as written. A bare
+ * one loses sentence punctuation at its end (`.` `,` `!` `?` `;` `:`) and the closing half of whatever opens right
+ * before it: `**link**`, `||link||`, `_link_`, `(link)`, `[text](link)`. Anything else at the end is kept, so
+ * `https://x/img?id=a_` stays as it is.
  */
 export function linksIn(content: string): string[] {
 	const links: string[] = [];
 	for (const match of content.matchAll(/(<)?(https?:\/\/[^\s<>]+)(>)?/gi)) {
 		const delimited = match[1] === "<" && match[3] === ">";
-		const link = delimited ? match[2] : match[2].replace(/[)\].,!?;:'"*_~|]+$/, "");
+		let link = match[2];
+		if (!delimited) {
+			const opener = /[([*_~|'"]*$/.exec(content.slice(0, match.index))?.[0] ?? "";
+			const closer = [...opener]
+				.reverse()
+				.map((c) => CLOSERS[c] ?? c)
+				.join("");
+			link = link.replace(/[.,!?;:]+$/, "");
+			if (closer && link.endsWith(closer)) link = link.slice(0, -closer.length).replace(/[.,!?;:]+$/, "");
+		}
 		try {
 			new URL(link);
 		} catch {
@@ -197,28 +213,53 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
-/** Refuses anything but http(s) to a host whose every address is public. */
-async function checkUrl(url: URL, resolve: Resolve, signal: AbortSignal): Promise<void> {
+/**
+ * Refuses anything but http(s) to a host whose every address is public, and gives the address to connect to (IPv4
+ * first), so the connection goes where the check looked.
+ */
+async function checkUrl(url: URL, resolve: Resolve, signal: AbortSignal): Promise<string> {
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("only http and https links");
 	const host = url.hostname.replace(/^\[|\]$/g, "");
 	const addresses = isIP(host) ? [host] : await abortable(resolve(host), signal);
 	if (addresses.length === 0) throw new Error(`${host} has no address`);
 	if (!addresses.every(isPublicAddress)) throw new Error(`${host} points at a private address`);
+	return addresses.find((a) => isIP(a) === 4) ?? addresses[0];
+}
+
+/**
+ * The request for `url` sent to `address` instead of whatever `fetch` would resolve: the Host header keeps the name,
+ * and for https the TLS server name and certificate check stay on the original host.
+ */
+export function pinnedRequest(url: URL, address: string): { target: URL; init: RequestInit } {
+	const target = new URL(url);
+	target.hostname = isIP(address) === 6 ? `[${address}]` : address;
+	const init: RequestInit & { tls?: object } = { headers: { Host: url.host } };
+	if (url.protocol === "https:") {
+		const name = url.hostname;
+		init.tls = { serverName: name, checkServerIdentity: (_host: string, cert: PeerCertificate) => checkServerIdentity(name, cert) };
+	}
+	return { target, init };
 }
 
 export type Download = (url: string) => Promise<Uint8Array>;
 
 /**
  * The bytes at `url`: http(s) to public addresses only (redirects checked too, at most 3), at most 8 MiB, 20 s in all
- * (DNS included). The address is checked before fetch resolves it again, as SneakyMobile's MemeUpload does.
+ * (DNS included). Each hop connects to the address that was checked (see pinnedRequest), so a host can't swap in a
+ * private address between the check and the connection.
  */
 export function guardedDownload(resolve: Resolve = resolveHost, fetcher: typeof fetch = fetch, timeoutMs = DOWNLOAD_TIMEOUT_MS): Download {
 	return async (link) => {
 		const signal = AbortSignal.timeout(timeoutMs);
 		let url = new URL(link);
 		for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-			await checkUrl(url, resolve, signal);
-			const res = await fetcher(url, { redirect: "manual", signal, headers: { "User-Agent": "MotherMouse-Bricktok", Accept: "image/*" } });
+			const { target, init } = pinnedRequest(url, await checkUrl(url, resolve, signal));
+			const res = await fetcher(target, {
+				...init,
+				redirect: "manual",
+				signal,
+				headers: { ...(init.headers as Record<string, string>), "User-Agent": "MotherMouse-Bricktok", Accept: "image/*" },
+			});
 			if (res.status >= 300 && res.status < 400) {
 				await res.body?.cancel();
 				const to = res.headers.get("location");
@@ -265,7 +306,12 @@ export async function insertMeme(sql: SQL, meme: Meme, submittedBy: string): Pro
 		)
 		select exists (select 1 from inserted) as stored,
 			exists (select 1 from sneakymobile.memes where sha256 = ${meme.sha256}) as known`;
-	return row.stored ? "stored" : row.known ? "known" : "path taken";
+	if (row.stored) return "stored";
+	if (row.known) return "known";
+	// The statement's snapshot can miss a row a concurrent insert (the same reaction delivered twice) committed while
+	// ON CONFLICT waited for it; a fresh statement sees it.
+	const [holder] = await sql`select sha256 from sneakymobile.memes where path = ${meme.path}`;
+	return holder?.sha256 === meme.sha256 ? "known" : "path taken";
 }
 
 type MemeMessage = Pick<Message, "id" | "attachments" | "content" | "react"> & { author: { id: string; username: string } };
@@ -286,7 +332,7 @@ export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, 
 		let known = 0;
 		let failed = 0;
 		for (const source of sources) {
-			const label = `${source.kind} ${source.url}`;
+			const label = sourceLabel(source);
 			let prepared: Prepared;
 			try {
 				prepared = await storableImage(await download(source.url));
@@ -328,6 +374,21 @@ export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, 
 	} catch (error) {
 		console.error(`${what}: storing the memes failed`, error);
 	}
+}
+
+/**
+ * A source for log lines: the kind, the host and path of the URL, never its query or user info, which can carry
+ * Discord's attachment signatures or a link's token.
+ */
+export function sourceLabel(source: MemeSource): string {
+	let where: string;
+	try {
+		const url = new URL(source.url);
+		where = `${url.protocol}//${url.host}${url.pathname}`;
+	} catch {
+		where = "(not a URL)";
+	}
+	return `${source.kind} ${source.index} ${where}`;
 }
 
 /** Whether a reacted message is in the memes channel. */

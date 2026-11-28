@@ -10,8 +10,10 @@ import {
 	memeFolder,
 	memePath,
 	memeSources,
+	pinnedRequest,
 	sniffImage,
 	storableImage,
+	sourceLabel,
 	storeBricktokMemes,
 	type Download,
 	type MemeSource,
@@ -27,12 +29,19 @@ type Row = { path: string; image: Uint8Array; contentType: string; sha256: strin
 
 /**
  * Stands in for PostgreSQL behind insertMeme: keeps the insert's sha256 and path rules, and answers `stored` and
- * `known` (from the rows there before the insert) like the statement does.
+ * `known` (from the rows there before the insert) like the statement does. `racing` rows are a concurrent insert that
+ * commits while the statement runs: its ON CONFLICT sees them, its snapshot (`known`) doesn't, a later statement does.
  */
-function fakeMemesSql(existing: Row[] = []) {
+function fakeMemesSql(existing: Row[] = [], racing: Row[] = []) {
 	const rows = [...existing];
 	const sql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
 		const text = strings.join("$");
+		if (text.startsWith("select sha256")) {
+			assert.match(text, /^select sha256 from sneakymobile\.memes where path = \$$/);
+			return rows.filter((r) => r.path === values[0]).map((r) => ({ sha256: r.sha256 }));
+		}
+		const committing = racing.splice(0);
+		const conflicts = (path: string) => [...rows, ...committing].some((r) => r.path === path);
 		assert.match(text, /insert into sneakymobile\.memes/);
 		assert.match(text, /'approved'.*'rawb', now\(\)/s);
 		assert.match(text, /where not exists \(select 1 from sneakymobile\.memes where sha256 = \$\)/);
@@ -41,7 +50,8 @@ function fakeMemesSql(existing: Row[] = []) {
 		const [path, image, contentType, sha256, submittedBy, ...shas] = values as [string, Uint8Array, string, string, string, string, string];
 		assert.deepEqual(shas, [sha256, sha256]);
 		const known = rows.some((r) => r.sha256 === sha256);
-		const stored = !known && !rows.some((r) => r.path === path);
+		const stored = !known && !conflicts(path);
+		rows.push(...committing);
 		if (stored) rows.push({ path, image, contentType, sha256, submittedBy });
 		return [{ stored, known }];
 	}) as unknown as SQL;
@@ -191,16 +201,24 @@ test("only public addresses count as public", () => {
 	for (const a of ["8.8.8.8", "162.159.128.233", "2606:4700::1111", "::ffff:8.8.8.8"]) assert.equal(isPublicAddress(a), true, a);
 });
 
+/**
+ * Answers by the URL the request means (its Host header put back), and records it with the address the request
+ * connected to and its TLS server name.
+ */
 function fakeFetch(responses: Record<string, () => Response>) {
 	const fetched: string[] = [];
-	const fetcher = (async (url: URL, init: RequestInit) => {
+	const connections: { href: string; address: string; serverName?: string }[] = [];
+	const fetcher = (async (target: URL, init: RequestInit & { tls?: { serverName?: string } }) => {
 		assert.equal(init.redirect, "manual");
-		fetched.push(url.href);
-		const respond = responses[url.href];
-		if (!respond) throw new Error(`unexpected fetch ${url.href}`);
+		const host = (init.headers as Record<string, string>).Host;
+		const href = new URL(`${target.pathname}${target.search}`, `${target.protocol}//${host}`).href;
+		fetched.push(href);
+		connections.push({ href, address: target.hostname, serverName: init.tls?.serverName });
+		const respond = responses[href];
+		if (!respond) throw new Error(`unexpected fetch ${href}`);
 		return respond();
 	}) as unknown as typeof fetch;
-	return { fetcher, fetched };
+	return { fetcher, fetched, connections };
 }
 
 const publicDns = async (host: string) => (host === "inside.example" ? ["192.168.0.5"] : ["93.184.215.14"]);
@@ -241,7 +259,7 @@ test("a download follows public redirects and stops at 8 MiB", async () => {
 	await assert.rejects(download("https://a.example/gone"), /answered 404/);
 });
 
-// Upload
+// Bricktok storage
 
 test("a red-gemmed message's images go in approved by rawb, submitted by the author, and get a ✅", async () => {
 	const { sql, rows } = fakeMemesSql();
@@ -313,7 +331,7 @@ test("a known image next to one that failed gets no ✅", async () => {
 		storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG, "https://x.example/broken.png": new Error("the link answered 500") })),
 	);
 	assert.deepEqual(reactions, []);
-	assert.ok(logs.some((l) => l.includes("skipped link https://x.example/broken.png: the download failed: the link answered 500")));
+	assert.ok(logs.some((l) => l.includes("skipped link 2 https://x.example/broken.png: the download failed: the link answered 500")));
 });
 
 test("a message with only non-image links stores nothing and gets no ✅", async () => {
@@ -332,7 +350,7 @@ test("a database failure is logged, not thrown", async () => {
 	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.deepEqual(reactions, []);
 	assert.ok(
-		logs.some((l) => l.includes("storing link https://x.example/new.png as achaka_/1550000000000000001_new.png failed") && l.includes("connection refused")),
+		logs.some((l) => l.includes("storing link 1 https://x.example/new.png as achaka_/1550000000000000001_new.png failed") && l.includes("connection refused")),
 	);
 });
 
@@ -364,4 +382,54 @@ test("a slow DNS lookup counts against the download's time", async () => {
 	const download = guardedDownload(() => new Promise(() => {}), fetcher, 50);
 	await assert.rejects(download("https://slow.example/x.png"), (e: Error) => e.name === "TimeoutError");
 	assert.deepEqual(fetched, []);
+});
+
+test("a bare link keeps trailing characters nothing opened before it", () => {
+	assert.deepEqual(linksIn("https://a.com/img?id=a_ and https://en.wikipedia.org/wiki/Cat_(animal) and [pic](https://a.com/m.png)."), [
+		"https://a.com/img?id=a_",
+		"https://en.wikipedia.org/wiki/Cat_(animal)",
+		"https://a.com/m.png",
+	]);
+});
+
+test("log lines show a source's kind, index, host and path, never its query or user info", () => {
+	assert.equal(
+		sourceLabel({ url: "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1&is=2&hm=secret", name: "cat.png", kind: "attachment", index: 1 }),
+		"attachment 1 https://cdn.discordapp.com/attachments/1/2/cat.png",
+	);
+	assert.equal(sourceLabel({ url: "https://user:pw@x.example/a.png?token=t", name: null, kind: "link", index: 2 }), "link 2 https://x.example/a.png");
+});
+
+test("the same reaction stored twice at once counts as already there, not as a path conflict", async () => {
+	const path = "achaka_/1550000000000000001_new.png";
+	const { sql, rows } = fakeMemesSql([], [{ path, image: PNG, contentType: "image/png", sha256: sha(PNG), submittedBy: "_achaka_" }]);
+	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
+	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
+	assert.equal(rows.length, 1);
+	assert.deepEqual(reactions, ["✅"]);
+	assert.ok(logs.some((l) => l.includes("is already on Bricktok")));
+});
+
+test("a download connects to the address it checked, keeping the host name for HTTP and TLS", async () => {
+	let lookups = 0;
+	// A rebinding host: public on the first lookup, private on any later one.
+	const rebinding = async () => (lookups++ === 0 ? ["2606:4700::6810:84e5", "104.16.132.229"] : ["127.0.0.1"]);
+	const { fetcher, connections } = fakeFetch({ "https://memes.example/x.png": () => new Response(PNG) });
+	assert.deepEqual(Buffer.from(await guardedDownload(rebinding, fetcher)("https://memes.example/x.png")), PNG);
+	assert.equal(lookups, 1);
+	assert.deepEqual(connections, [{ href: "https://memes.example/x.png", address: "104.16.132.229", serverName: "memes.example" }]);
+});
+
+test("a pinned https request checks the certificate against the original host", () => {
+	const { target, init } = pinnedRequest(new URL("https://memes.example:8443/a.png?x=1"), "2606:4700::1");
+	assert.equal(target.href, "https://[2606:4700::1]:8443/a.png?x=1");
+	assert.deepEqual(init.headers, { Host: "memes.example:8443" });
+	const tls = (init as { tls: { serverName: string; checkServerIdentity: (h: string, c: object) => Error | undefined } }).tls;
+	assert.equal(tls.serverName, "memes.example");
+	const cert = { subject: { CN: "other.example" }, subjectaltname: "DNS:other.example" };
+	assert.ok(tls.checkServerIdentity("2606:4700::1", cert) instanceof Error);
+	assert.equal(tls.checkServerIdentity("2606:4700::1", { subject: { CN: "memes.example" }, subjectaltname: "DNS:memes.example" }), undefined);
+	const plain = pinnedRequest(new URL("http://memes.example/a.png"), "93.184.215.14");
+	assert.equal(plain.target.href, "http://93.184.215.14/a.png");
+	assert.equal("tls" in plain.init, false);
 });

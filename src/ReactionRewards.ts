@@ -35,9 +35,9 @@ const RAWB_USER_ID = "90956966947467264";
 /**
  * Accounts come from SneakyUserMeta's tables (`accounts`) and mail goes to SneakyMail's (`mail`); the reminder
  * timestamp is still PocketBase's. In the memes channel the red gem also puts the message's images on Bricktok
- * (`memes`, see BricktokMemes).
+ * (`memesSql`, see BricktokMemes).
  */
-export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null, memes: SQL | null) {
+export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null, memesSql: SQL | null) {
 	new CronJob("0 0 18 * * *", async () => {
 		const lastTimestampRecord = await db
 			.collection("settings")
@@ -77,7 +77,7 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 				const storeMemes = async () => {
 					if (!isInMemesChannel(message)) return;
 					try {
-						await storeBricktokMemes(memes, message.partial ? await message.fetch() : message);
+						await storeBricktokMemes(memesSql, message.partial ? await message.fetch() : message);
 					} catch (error) {
 						console.error(`BricktokMemes: message ${message.id}: fetching the message failed`, error);
 					}

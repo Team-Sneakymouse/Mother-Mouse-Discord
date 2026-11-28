@@ -14,11 +14,15 @@ writes to a dev one.
 ## What is stored
 
 - **Sources:** every image attachment (and any attachment Discord gives no type), then every `http(s)` link in the
-  text, once each. A link in `<…>` is taken exactly as written; a bare one loses trailing punctuation and Markdown
-  (`**`, `_`, `~~`, `||`). Links that turn out not to be images (a Tenor page, a YouTube video) are ignored.
-- **Formats:** decided by the bytes, not the name or the server's content type. PNG, JPEG and GIF are stored as they
-  are (Bricktok shows a GIF's first frame); WebP is converted to PNG with Bun's built-in `Bun.Image`. Anything else,
-  or anything over 8 MiB, is skipped with a log line.
+  text, once each. A link in `<…>` is taken exactly as written. A bare one loses sentence punctuation at its end and
+  the closing half of whatever opens right before it (`**link**`, `||link||`, `_link_`, `(link)`, `[text](link)`);
+  other trailing characters stay (`https://x/img?id=a_`, `…/wiki/Cat_(animal)`). Links that turn out not to be images
+  (a Tenor page, a YouTube video) are ignored.
+- **Formats:** decided by the bytes' signature, not the name or the server's content type. PNG, JPEG and GIF are
+  stored as they are (Bricktok shows a GIF's first frame); WebP is converted to PNG with Bun's built-in `Bun.Image`.
+  Anything else, or anything over 8 MiB, is skipped with a log line. The bytes aren't decoded: a broken file with a
+  valid signature would be stored, and SneakyMobile then logs "not a picture Java can read" and leaves it out of the
+  feed. Rawb only gems images Discord could show, so this isn't checked further.
 - **Row:** `status = 'approved'`, `reviewed_by = 'rawb'`, `reviewed_at = now()` (the reaction is the approval),
   `submitted_by` = the author's Discord username, `creator` and `caption` NULL (Bricktok then shows a random creator
   and random tags). Removing the reaction changes nothing; reject or delete a meme in the table.
@@ -38,7 +42,9 @@ writes to a dev one.
 - **Duplicates:** an image whose sha256 is already in the table, under any path, is not stored again, and an existing
   path is never overwritten (`ON CONFLICT (path) DO NOTHING`). Rawb reacting again, or Discord delivering the reaction
   twice, stores nothing new. One statement both inserts and tells the three cases apart: stored, bytes already there,
-  or path taken by other bytes. The sha256 check isn't a constraint: two different messages carrying the same image,
+  or path taken by other bytes. When it reports the path taken, a second read of that path settles whether a
+  concurrent insert of the same reaction got there first (the statement's snapshot can't see that row). The sha256
+  check isn't a constraint: two different messages carrying the same image,
   gemmed at the same instant, could both go in; delete one by hand if it ever happens.
 
 ## Feedback
@@ -46,8 +52,9 @@ writes to a dev one.
 The bot reacts ✅ on the message when at least one image went in, or when every image was on Bricktok already. When
 an image failed and none went in, there is no ✅. Failures are a download error, over 8 MiB, a WebP that wouldn't
 convert, a failed insert, or the image's path already holding a different image (a link that now serves another
-picture). The log says why for each image (`BricktokMemes: message <id>: …`); a failed insert goes to the error log
-with the path. Nothing is ever thrown out of the listener.
+picture). The log says why for each image (`BricktokMemes: message <id>: link 2 https://host/path: …`); a failed
+insert goes to the error log with the path. Log lines name a URL by scheme, host and path only: its query and user
+info (Discord's attachment signatures, a link's token) are left out. Nothing is ever thrown out of the listener.
 
 ## Links
 
@@ -55,9 +62,10 @@ Links are fetched the way SneakyMobile's `/sneakymobile bricktok upload` (`MemeU
 `https` only, every address of the host must be public (no loopback, private, link-local, CGNAT/NetBird
 `100.64.0.0/10`, multicast or unique-local IPv6), redirects are followed by hand and checked the same way (at most 3),
 8 MiB at most (by `Content-Length` and while reading), 20 s for the whole download, DNS lookups included.
-Attachments are downloaded from Discord's CDN through the same path. As in SneakyMobile, the host is resolved for the
-check and again by `fetch`: a host that changes its address between the two (DNS rebinding) could still reach a
-private address. Only Rawb can trigger a download, and only an image response is ever stored.
+Attachments are downloaded from Discord's CDN through the same path. Unlike SneakyMobile, the host is resolved once
+per hop and the request connects to the address that was checked (IPv4 first), with the `Host` header, the TLS server
+name and the certificate check (`tls.checkServerIdentity`) kept on the original host name. A host that changes its
+address between the check and the connection (DNS rebinding) can't reach a private one.
 
 ## Access
 
@@ -80,5 +88,6 @@ The hand backfill also used `reviewed_by = 'rawb'`, so check the `created` times
 ## Tests
 
 `tests/BricktokMemes.test.ts` covers the folder and path rules, the sources, the formats, the address guard and
-downloads, and storing with a fake that keeps the insert's sha256 and path rules. Neither the Discord listener nor
-real PostgreSQL is exercised; check those on the live bot after a deploy.
+downloads, the log labels, and storing against a fake that keeps the insert's sha256 and path rules and can play a
+concurrent insert. The Discord listener wiring isn't exercised, and PostgreSQL only through that fake; check both on
+the live bot after a deploy.
