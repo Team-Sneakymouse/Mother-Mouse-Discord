@@ -178,6 +178,7 @@ import ChannelClearVoting from "./ChannelClearVoting.js";
 import AccountManagement from "./AccountManagement/index.js";
 import { accountStoreFromEnv } from "./AccountManagement/store.js";
 import { mailSenderFromEnv } from "./utils/SneakyMail.js";
+import { postgresFromEnv } from "./utils/postgres.js";
 
 // Leaderboard Rewards
 import LeaderboardRewards from "./LeaderboardRewards.js";
@@ -253,7 +254,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	AccountManagement(client, server);
 	// SEPromo(client, pocketbase);
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
-	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv());
+	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
 	PatchnoteForwarding(client);
 	DonationBarPosting(client, pocketbase);
 	StreamManager(client, pocketbase);

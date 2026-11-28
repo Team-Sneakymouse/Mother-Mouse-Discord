@@ -1,7 +1,9 @@
 import { CronJob } from "cron";
+import type { SQL } from "bun";
 import { Client, User } from "discord.js";
 import PocketBase, { RecordModel } from "pocketbase";
 import type { AccountStore } from "./AccountManagement/store.js";
+import { isInMemesChannel, RED_GEM, storeBricktokMemes } from "./BricktokMemes.js";
 import { resendStatement, SourceKeyReusedError, type MailSender, type RewardMail } from "./utils/SneakyMail.js";
 
 type SettingsRecord = RecordModel & {
@@ -32,9 +34,10 @@ const RAWB_USER_ID = "90956966947467264";
 
 /**
  * Accounts come from SneakyUserMeta's tables (`accounts`) and mail goes to SneakyMail's (`mail`); the reminder
- * timestamp is still PocketBase's.
+ * timestamp is still PocketBase's. In the memes channel the red gem also puts the message's images on Bricktok
+ * (`memesSql`, see BricktokMemes).
  */
-export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null) {
+export default function ReactionRewards(client: Client, db: PocketBase, accounts: AccountStore | null, mail: MailSender | null, memesSql: SQL | null) {
 	new CronJob("0 0 18 * * *", async () => {
 		const lastTimestampRecord = await db
 			.collection("settings")
@@ -51,7 +54,7 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 			const rawb = await client.users.fetch(RAWB_USER_ID);
 			const rawbDm = rawb.dmChannel;
 			const msg = await rawbDm?.send("It has been over 5 days since the last <:robRedGem:631970752576487463> reaction.");
-			await msg?.react("robRedGem:631970752576487463");
+			await msg?.react(RED_GEM);
 		}
 	}).start();
 
@@ -69,8 +72,19 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 		if (!reaction.message.author) return;
 
 		switch (reaction.emoji.identifier) {
-			case "robRedGem:631970752576487463":
-				return awardDragoncoins(db, accounts, mail, reaction.message.author, reaction.message.id);
+			case RED_GEM: {
+				const message = reaction.message;
+				const storeMemes = async () => {
+					if (!isInMemesChannel(message)) return;
+					try {
+						await storeBricktokMemes(memesSql, message.partial ? await message.fetch() : message);
+					} catch (error) {
+						console.error(`BricktokMemes: message ${message.id}: fetching the message failed`, error);
+					}
+				};
+				await Promise.all([awardDragoncoins(db, accounts, mail, reaction.message.author, message.id), storeMemes()]);
+				return;
+			}
 		}
 	});
 }
