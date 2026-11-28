@@ -12,7 +12,7 @@ import {
 	memeSources,
 	sniffImage,
 	storableImage,
-	uploadMemes,
+	storeBricktokMemes,
 	type Download,
 	type MemeSource,
 } from "../src/BricktokMemes.ts";
@@ -25,7 +25,10 @@ const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
 type Row = { path: string; image: Uint8Array; contentType: string; sha256: string; submittedBy: string };
 
-/** Stands in for PostgreSQL behind insertMeme: keeps the insert's sha256 and path rules. */
+/**
+ * Stands in for PostgreSQL behind insertMeme: keeps the insert's sha256 and path rules, and answers `stored` and
+ * `known` (from the rows there before the insert) like the statement does.
+ */
 function fakeMemesSql(existing: Row[] = []) {
 	const rows = [...existing];
 	const sql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -34,11 +37,13 @@ function fakeMemesSql(existing: Row[] = []) {
 		assert.match(text, /'approved'.*'rawb', now\(\)/s);
 		assert.match(text, /where not exists \(select 1 from sneakymobile\.memes where sha256 = \$\)/);
 		assert.match(text, /on conflict \(path\) do nothing/);
-		const [path, image, contentType, sha256, submittedBy, sha256Again] = values as [string, Uint8Array, string, string, string, string];
-		assert.equal(sha256Again, sha256);
-		if (rows.some((r) => r.sha256 === sha256 || r.path === path)) return [];
-		rows.push({ path, image, contentType, sha256, submittedBy });
-		return [{ path }];
+		assert.match(text, /exists \(select 1 from inserted\) as stored,\s+exists \(select 1 from sneakymobile\.memes where sha256 = \$\) as known/);
+		const [path, image, contentType, sha256, submittedBy, ...shas] = values as [string, Uint8Array, string, string, string, string, string];
+		assert.deepEqual(shas, [sha256, sha256]);
+		const known = rows.some((r) => r.sha256 === sha256);
+		const stored = !known && !rows.some((r) => r.path === path);
+		if (stored) rows.push({ path, image, contentType, sha256, submittedBy });
+		return [{ stored, known }];
 	}) as unknown as SQL;
 	return { sql, rows };
 }
@@ -56,7 +61,7 @@ function message(opts: { content?: string; attachments?: { url: string; name: st
 			async react(emoji: string) {
 				reactions.push(emoji);
 			},
-		} as unknown as Parameters<typeof uploadMemes>[1],
+		} as unknown as Parameters<typeof storeBricktokMemes>[1],
 	};
 }
 
@@ -112,11 +117,14 @@ test("a link's name comes from its URL path, else link_<n>", () => {
 	assert.equal(memePath("f", "9", link("https://example.com/%E0%A4%A", 4), "image/png"), "f/9__E0_A4_A.png");
 });
 
-test("a path fits the table's rules even for a very long name", () => {
-	const path = memePath("f".repeat(64), "1550000000000000001", attachment(`${"x".repeat(500)}.png`), "image/png");
-	assert.ok(path.length <= 300, `${path.length}`);
-	assert.doesNotMatch(path, /(^\/|\.\.|\\)/);
-	assert.match(path, /\.png$/);
+test("a path fits the table's rules even for a very long name, copies included", () => {
+	for (const copy of [1, 2, 12]) {
+		const path = memePath("f".repeat(64), "1550000000000000001", attachment(`${"x".repeat(500)}.png`), "image/png", copy);
+		assert.ok(path.length <= 300, `${path.length}`);
+		assert.doesNotMatch(path, /(^\/|\.\.|\\)/);
+		assert.match(path, copy > 1 ? new RegExp(`x_${copy}\\.png$`) : /x\.png$/);
+	}
+	assert.equal(memePath("f", "9", attachment("meme.png"), "image/png", 2), "f/9_meme_2.png");
 });
 
 // Sources
@@ -126,6 +134,15 @@ test("links come from the text once each, without <> or trailing punctuation", (
 		"https://a.com/x.png",
 		"https://b.com/y.gif",
 	]);
+	assert.deepEqual(linksIn("**https://a.com/bold.png** ||https://a.com/spoiler.png|| _https://a.com/it.png_"), [
+		"https://a.com/bold.png",
+		"https://a.com/spoiler.png",
+		"https://a.com/it.png",
+	]);
+});
+
+test("a link in <> is taken as written, trailing characters included", () => {
+	assert.deepEqual(linksIn("<https://a.com/img?id=a_> <https://a.com/x~>"), ["https://a.com/img?id=a_", "https://a.com/x~"]);
 });
 
 test("sources are the image attachments, then the links that aren't attachments", () => {
@@ -156,10 +173,12 @@ test("PNG, JPEG and GIF are stored as they are; WebP becomes PNG; anything else 
 	const webp = await new Bun.Image(PNG).webp({ lossless: true }).bytes();
 	assert.equal(sniffImage(webp), "image/webp");
 	const converted = await storableImage(webp);
-	assert.ok(typeof converted !== "string");
+	assert.ok(!("skip" in converted));
 	assert.equal(converted.contentType, "image/png");
 	assert.equal(sniffImage(converted.image), "image/png");
-	assert.equal(typeof (await storableImage(HTML)), "string");
+	assert.deepEqual(await storableImage(HTML), { skip: "ignore", reason: "not a PNG, JPEG, GIF or WebP image" });
+	const huge = Buffer.concat([PNG, new Uint8Array(MAX_IMAGE_BYTES)]);
+	assert.deepEqual(await storableImage(huge), { skip: "fail", reason: "it is over 8 MiB" });
 });
 
 // Downloads
@@ -239,7 +258,7 @@ test("a red-gemmed message's images go in approved by rawb, submitted by the aut
 		"https://i.imgur.com/cat.gif": GIF,
 		"https://tenor.com/view/dance": HTML,
 	};
-	await quietly(() => uploadMemes(sql, m, downloads(files)));
+	await quietly(() => storeBricktokMemes(sql, m, downloads(files)));
 	assert.deepEqual(
 		rows.map((r) => [r.path, r.contentType, r.sha256, r.submittedBy]),
 		[
@@ -260,7 +279,7 @@ test("two images whose names map to one path both go in", async () => {
 		],
 	});
 	const webp = await new Bun.Image(PNG).resize(2, 2).webp().bytes();
-	await quietly(() => uploadMemes(sql, m, downloads({ "https://cdn.discordapp.com/1": PNG, "https://cdn.discordapp.com/2": webp })));
+	await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://cdn.discordapp.com/1": PNG, "https://cdn.discordapp.com/2": webp })));
 	assert.deepEqual(
 		rows.map((r) => r.path),
 		["achaka_/1550000000000000001_meme.png", "achaka_/1550000000000000001_meme_2.png"],
@@ -271,9 +290,9 @@ test("reacting again stores nothing new and still gets a ✅", async () => {
 	const { sql, rows } = fakeMemesSql();
 	const files = { "https://cdn.discordapp.com/a/one.png": PNG };
 	const att = [{ url: "https://cdn.discordapp.com/a/one.png", name: "one.png", contentType: "image/png" }];
-	await quietly(() => uploadMemes(sql, message({ attachments: att }).message, downloads(files)));
+	await quietly(() => storeBricktokMemes(sql, message({ attachments: att }).message, downloads(files)));
 	const again = message({ attachments: att });
-	await quietly(() => uploadMemes(sql, again.message, downloads(files)));
+	await quietly(() => storeBricktokMemes(sql, again.message, downloads(files)));
 	assert.equal(rows.length, 1);
 	assert.deepEqual(again.reactions, ["✅"]);
 });
@@ -281,7 +300,7 @@ test("reacting again stores nothing new and still gets a ✅", async () => {
 test("an image already on Bricktok under another path is not stored again", async () => {
 	const { sql, rows } = fakeMemesSql([{ path: "cats/old.png", image: PNG, contentType: "image/png", sha256: sha(PNG), submittedBy: "import" }]);
 	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
-	const { logs } = await quietly(() => uploadMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
+	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.equal(rows.length, 1);
 	assert.deepEqual(reactions, ["✅"]);
 	assert.ok(logs.some((l) => l.includes("already on Bricktok")));
@@ -291,16 +310,16 @@ test("a known image next to one that failed gets no ✅", async () => {
 	const { sql } = fakeMemesSql([{ path: "cats/old.png", image: PNG, contentType: "image/png", sha256: sha(PNG), submittedBy: "import" }]);
 	const { message: m, reactions } = message({ content: "https://x.example/new.png https://x.example/broken.png" });
 	const { logs } = await quietly(() =>
-		uploadMemes(sql, m, downloads({ "https://x.example/new.png": PNG, "https://x.example/broken.png": new Error("the link answered 500") })),
+		storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG, "https://x.example/broken.png": new Error("the link answered 500") })),
 	);
 	assert.deepEqual(reactions, []);
-	assert.ok(logs.some((l) => l.includes("skipped link https://x.example/broken.png: the link answered 500")));
+	assert.ok(logs.some((l) => l.includes("skipped link https://x.example/broken.png: the download failed: the link answered 500")));
 });
 
 test("a message with only non-image links stores nothing and gets no ✅", async () => {
 	const { sql, rows } = fakeMemesSql();
 	const { message: m, reactions } = message({ content: "https://tenor.com/view/dance" });
-	await quietly(() => uploadMemes(sql, m, downloads({ "https://tenor.com/view/dance": HTML })));
+	await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://tenor.com/view/dance": HTML })));
 	assert.equal(rows.length, 0);
 	assert.deepEqual(reactions, []);
 });
@@ -310,9 +329,11 @@ test("a database failure is logged, not thrown", async () => {
 		throw new Error("connection refused");
 	}) as unknown as SQL;
 	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
-	const { logs } = await quietly(() => uploadMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
+	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.deepEqual(reactions, []);
-	assert.ok(logs.some((l) => l.includes("connection refused")));
+	assert.ok(
+		logs.some((l) => l.includes("storing link https://x.example/new.png as achaka_/1550000000000000001_new.png failed") && l.includes("connection refused")),
+	);
 });
 
 test("a failed ✅ and a missing database are logged, not thrown", async () => {
@@ -321,8 +342,26 @@ test("a failed ✅ and a missing database are logged, not thrown", async () => {
 	m.react = async () => {
 		throw new Error("Missing Permissions");
 	};
-	const { logs } = await quietly(() => uploadMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
+	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
 	assert.ok(logs.some((l) => l.includes("reacting ✅ failed")));
-	const none = await quietly(() => uploadMemes(null, m, downloads({})));
+	const none = await quietly(() => storeBricktokMemes(null, m, downloads({})));
 	assert.ok(none.logs.some((l) => l.includes("PGHOST unset")));
+});
+
+test("a path already holding a different image is a failure, not a ✅", async () => {
+	const { sql, rows } = fakeMemesSql([
+		{ path: "achaka_/1550000000000000001_new.png", image: JPEG, contentType: "image/jpeg", sha256: sha(JPEG), submittedBy: "_achaka_" },
+	]);
+	const { message: m, reactions } = message({ content: "https://x.example/new.png" });
+	const { logs } = await quietly(() => storeBricktokMemes(sql, m, downloads({ "https://x.example/new.png": PNG })));
+	assert.equal(rows.length, 1);
+	assert.deepEqual(reactions, []);
+	assert.ok(logs.some((l) => l.includes("already holds a different image")));
+});
+
+test("a slow DNS lookup counts against the download's time", async () => {
+	const { fetcher, fetched } = fakeFetch({});
+	const download = guardedDownload(() => new Promise(() => {}), fetcher, 50);
+	await assert.rejects(download("https://slow.example/x.png"), (e: Error) => e.name === "TimeoutError");
+	assert.deepEqual(fetched, []);
 });

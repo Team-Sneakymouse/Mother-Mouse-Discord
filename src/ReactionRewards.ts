@@ -3,7 +3,7 @@ import type { SQL } from "bun";
 import { Client, User } from "discord.js";
 import PocketBase, { RecordModel } from "pocketbase";
 import type { AccountStore } from "./AccountManagement/store.js";
-import { isMemeMessage, uploadMemes } from "./BricktokMemes.js";
+import { isInMemesChannel, storeBricktokMemes } from "./BricktokMemes.js";
 import { resendStatement, SourceKeyReusedError, type MailSender, type RewardMail } from "./utils/SneakyMail.js";
 
 type SettingsRecord = RecordModel & {
@@ -75,9 +75,9 @@ export default function ReactionRewards(client: Client, db: PocketBase, accounts
 			case "robRedGem:631970752576487463": {
 				const message = reaction.message;
 				const storeMemes = async () => {
-					if (!isMemeMessage(message)) return;
+					if (!isInMemesChannel(message)) return;
 					try {
-						await uploadMemes(memes, message.partial ? await message.fetch() : message);
+						await storeBricktokMemes(memes, message.partial ? await message.fetch() : message);
 					} catch (error) {
 						console.error(`BricktokMemes: message ${message.id}: fetching the message failed`, error);
 					}

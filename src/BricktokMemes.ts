@@ -33,20 +33,26 @@ export function sniffImage(bytes: Uint8Array): ContentType | "image/webp" | null
 	return null;
 }
 
-export const NOT_AN_IMAGE = "not a PNG, JPEG, GIF or WebP image";
+/**
+ * What became of downloaded bytes: an image for the table, `ignore` for something that isn't an image (a link to a
+ * web page), or `fail` for an image that can't be stored.
+ */
+export type Prepared = { image: Uint8Array; contentType: ContentType } | { skip: "ignore" | "fail"; reason: string };
 
-/** PNG, JPEG and GIF as they are; WebP as PNG (Bun.Image, first frame). Anything else: a reason to skip it. */
-export async function storableImage(bytes: Uint8Array): Promise<{ image: Uint8Array; contentType: ContentType } | string> {
+/** PNG, JPEG and GIF as they are; WebP as PNG (Bun.Image, first frame); over 8 MiB fails; anything else is ignored. */
+export async function storableImage(bytes: Uint8Array): Promise<Prepared> {
 	const type = sniffImage(bytes);
-	if (type == null) return NOT_AN_IMAGE;
-	if (type !== "image/webp") return { image: bytes, contentType: type };
-	let png: Uint8Array;
-	try {
-		png = await new Bun.Image(bytes).png().bytes();
-	} catch (error) {
-		return `the WebP could not be converted: ${error instanceof Error ? error.message : error}`;
+	if (type == null) return { skip: "ignore", reason: "not a PNG, JPEG, GIF or WebP image" };
+	let image = bytes;
+	if (type === "image/webp") {
+		try {
+			image = await new Bun.Image(bytes).png().bytes();
+		} catch (error) {
+			return { skip: "fail", reason: `the WebP could not be converted: ${error instanceof Error ? error.message : error}` };
+		}
 	}
-	return { image: png, contentType: "image/png" };
+	if (image.length > MAX_IMAGE_BYTES) return { skip: "fail", reason: "it is over 8 MiB" };
+	return { image, contentType: type === "image/webp" ? "image/png" : type };
 }
 
 /**
@@ -95,23 +101,29 @@ function nameFromUrl(url: string): string | null {
 
 /**
  * `<folder>/<message id>_<name>.<ext>`, the extension matching the stored type. Links take their name from the URL
- * path; without one they are `link_<n>`, attachments `image_<n>`.
+ * path; without one they are `link_<n>`, attachments `image_<n>`. `copy` > 1 (a second image of the message with the
+ * same name) adds `_<copy>` to the name. The whole path stays within 300 characters.
  */
-export function memePath(folder: string, messageId: string, source: MemeSource, contentType: ContentType): string {
+export function memePath(folder: string, messageId: string, source: MemeSource, contentType: ContentType, copy = 1): string {
 	const fallback = `${source.kind === "link" ? "link" : "image"}_${source.index}`;
 	const name = source.kind === "link" ? nameFromUrl(source.url) : source.name;
 	const { base, ext } = safeName(name ?? "", contentType);
 	const prefix = `${folder}/${messageId}_`;
-	const room = MAX_PATH_LENGTH - prefix.length - ext.length - 1;
+	const suffix = copy > 1 ? `_${copy}` : "";
+	const room = MAX_PATH_LENGTH - prefix.length - suffix.length - ext.length - 1;
 	// The table refuses `..` anywhere in a path.
-	return `${prefix}${(base ?? fallback).slice(0, room)}.${ext}`.replace(/\.{2,}/g, ".");
+	return `${prefix}${(base ?? fallback).slice(0, room)}${suffix}.${ext}`.replace(/\.{2,}/g, ".");
 }
 
-/** The http(s) links in a message's text, in order, once each. `<...>` (no embed) and trailing punctuation are dropped. */
+/**
+ * The http(s) links in a message's text, in order, once each. A link in `<...>` (no embed) is taken as written; a bare
+ * one loses trailing punctuation and Markdown (`**`, `_`, `~~`, `||`).
+ */
 export function linksIn(content: string): string[] {
 	const links: string[] = [];
-	for (const match of content.matchAll(/<?(https?:\/\/[^\s<>]+)>?/gi)) {
-		const link = match[1].replace(/[)\].,!?;:'"*_~|]+$/, "");
+	for (const match of content.matchAll(/(<)?(https?:\/\/[^\s<>]+)(>)?/gi)) {
+		const delimited = match[1] === "<" && match[3] === ">";
+		const link = delimited ? match[2] : match[2].replace(/[)\].,!?;:'"*_~|]+$/, "");
 		try {
 			new URL(link);
 		} catch {
@@ -175,11 +187,21 @@ export function isPublicAddress(address: string): boolean {
 export type Resolve = (host: string) => Promise<string[]>;
 const resolveHost: Resolve = async (host) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
+/** Rejects when `signal` aborts, so a slow DNS lookup counts against the download's time. */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	signal.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
+}
+
 /** Refuses anything but http(s) to a host whose every address is public. */
-async function checkUrl(url: URL, resolve: Resolve): Promise<void> {
+async function checkUrl(url: URL, resolve: Resolve, signal: AbortSignal): Promise<void> {
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("only http and https links");
 	const host = url.hostname.replace(/^\[|\]$/g, "");
-	const addresses = isIP(host) ? [host] : await resolve(host);
+	const addresses = isIP(host) ? [host] : await abortable(resolve(host), signal);
 	if (addresses.length === 0) throw new Error(`${host} has no address`);
 	if (!addresses.every(isPublicAddress)) throw new Error(`${host} points at a private address`);
 }
@@ -187,15 +209,15 @@ async function checkUrl(url: URL, resolve: Resolve): Promise<void> {
 export type Download = (url: string) => Promise<Uint8Array>;
 
 /**
- * The bytes at `url`: http(s) to public addresses only (redirects checked too, at most 3), at most 8 MiB, 20 s in all.
- * The address is checked before fetch resolves it again, as SneakyMobile's MemeUpload does.
+ * The bytes at `url`: http(s) to public addresses only (redirects checked too, at most 3), at most 8 MiB, 20 s in all
+ * (DNS included). The address is checked before fetch resolves it again, as SneakyMobile's MemeUpload does.
  */
-export function guardedDownload(resolve: Resolve = resolveHost, fetcher: typeof fetch = fetch): Download {
+export function guardedDownload(resolve: Resolve = resolveHost, fetcher: typeof fetch = fetch, timeoutMs = DOWNLOAD_TIMEOUT_MS): Download {
 	return async (link) => {
-		const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+		const signal = AbortSignal.timeout(timeoutMs);
 		let url = new URL(link);
 		for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-			await checkUrl(url, resolve);
+			await checkUrl(url, resolve, signal);
 			const res = await fetcher(url, { redirect: "manual", signal, headers: { "User-Agent": "MotherMouse-Bricktok", Accept: "image/*" } });
 			if (res.status >= 300 && res.status < 400) {
 				await res.body?.cancel();
@@ -225,18 +247,25 @@ export function guardedDownload(resolve: Resolve = resolveHost, fetcher: typeof 
 	};
 }
 
+/** What insertMeme did: stored it, found its bytes already in the table, or found its path taken by other bytes. */
+export type InsertOutcome = "stored" | "known" | "path taken";
+
 /**
- * Stores `meme` approved by Rawb unless the table already has its bytes (under any path) or its path. True when it
- * went in, false when it was already there.
+ * Stores `meme` approved by Rawb unless the table already has its bytes (under any path) or its path. One statement:
+ * `known` is read from the snapshot before the insert, so it only sees rows that were there already.
  */
-export async function insertMeme(sql: SQL, meme: Meme, submittedBy: string): Promise<boolean> {
-	const rows = await sql`
-		insert into sneakymobile.memes (path, image, content_type, sha256, status, submitted_by, reviewed_by, reviewed_at)
-		select ${meme.path}, ${meme.image}, ${meme.contentType}, ${meme.sha256}, 'approved', ${submittedBy}, 'rawb', now()
-		where not exists (select 1 from sneakymobile.memes where sha256 = ${meme.sha256})
-		on conflict (path) do nothing
-		returning path`;
-	return rows.length > 0;
+export async function insertMeme(sql: SQL, meme: Meme, submittedBy: string): Promise<InsertOutcome> {
+	const [row] = await sql`
+		with inserted as (
+			insert into sneakymobile.memes (path, image, content_type, sha256, status, submitted_by, reviewed_by, reviewed_at)
+			select ${meme.path}, ${meme.image}, ${meme.contentType}, ${meme.sha256}, 'approved', ${submittedBy}, 'rawb', now()
+			where not exists (select 1 from sneakymobile.memes where sha256 = ${meme.sha256})
+			on conflict (path) do nothing
+			returning path
+		)
+		select exists (select 1 from inserted) as stored,
+			exists (select 1 from sneakymobile.memes where sha256 = ${meme.sha256}) as known`;
+	return row.stored ? "stored" : row.known ? "known" : "path taken";
 }
 
 type MemeMessage = Pick<Message, "id" | "attachments" | "content" | "react"> & { author: { id: string; username: string } };
@@ -245,7 +274,7 @@ type MemeMessage = Pick<Message, "id" | "attachments" | "content" | "react"> & {
  * Puts the images of `message` on Bricktok and reacts ✅ when at least one went in, or when every image was there
  * already. Links that aren't images are ignored; every skipped image is logged. Never rejects: it runs in a Discord listener.
  */
-export async function uploadMemes(sql: SQL | null, message: MemeMessage, download: Download = guardedDownload()): Promise<void> {
+export async function storeBricktokMemes(sql: SQL | null, message: MemeMessage, download: Download = guardedDownload()): Promise<void> {
 	const what = `BricktokMemes: message ${message.id}`;
 	try {
 		if (!sql) return console.error(`${what}: no PostgreSQL database (PGHOST unset); no memes stored`);
@@ -258,36 +287,40 @@ export async function uploadMemes(sql: SQL | null, message: MemeMessage, downloa
 		let failed = 0;
 		for (const source of sources) {
 			const label = `${source.kind} ${source.url}`;
+			let prepared: Prepared;
 			try {
-				const prepared = await storableImage(await download(source.url));
-				if (prepared === NOT_AN_IMAGE) {
-					console.log(`${what}: ignored ${label}: ${prepared}`);
-					continue;
-				}
-				if (typeof prepared === "string") {
-					failed++;
-					console.log(`${what}: skipped ${label}: ${prepared}`);
-					continue;
-				}
-				if (prepared.image.length > MAX_IMAGE_BYTES) {
-					failed++;
-					console.log(`${what}: skipped ${label}: it is over 8 MiB`);
-					continue;
-				}
-				let path = memePath(folder, message.id, source, prepared.contentType);
-				for (let n = 2; paths.has(path); n++) path = path.replace(/(_\d+)?(\.\w+)$/, `_${n}$2`);
-				paths.add(path);
-				const sha256 = createHash("sha256").update(prepared.image).digest("hex");
-				if (await insertMeme(sql, { path, sha256, ...prepared }, message.author.username)) {
-					added++;
-					console.log(`${what}: stored ${label} as ${path}`);
-				} else {
-					known++;
-					console.log(`${what}: ${label} is already on Bricktok (sha256 ${sha256} or path ${path})`);
-				}
+				prepared = await storableImage(await download(source.url));
 			} catch (error) {
 				failed++;
-				console.log(`${what}: skipped ${label}: ${error instanceof Error ? error.message : error}`);
+				console.log(`${what}: skipped ${label}: the download failed: ${error instanceof Error ? error.message : error}`);
+				continue;
+			}
+			if ("skip" in prepared) {
+				if (prepared.skip === "fail") failed++;
+				console.log(`${what}: ${prepared.skip === "fail" ? "skipped" : "ignored"} ${label}: ${prepared.reason}`);
+				continue;
+			}
+			let path = memePath(folder, message.id, source, prepared.contentType);
+			for (let copy = 2; paths.has(path); copy++) path = memePath(folder, message.id, source, prepared.contentType, copy);
+			paths.add(path);
+			const sha256 = createHash("sha256").update(prepared.image).digest("hex");
+			let outcome: InsertOutcome;
+			try {
+				outcome = await insertMeme(sql, { path, sha256, ...prepared }, message.author.username);
+			} catch (error) {
+				failed++;
+				console.error(`${what}: storing ${label} as ${path} failed`, error);
+				continue;
+			}
+			if (outcome === "stored") {
+				added++;
+				console.log(`${what}: stored ${label} as ${path}`);
+			} else if (outcome === "known") {
+				known++;
+				console.log(`${what}: ${label} is already on Bricktok (sha256 ${sha256})`);
+			} else {
+				failed++;
+				console.log(`${what}: skipped ${label}: ${path} already holds a different image`);
 			}
 		}
 		if (added > 0 || (known > 0 && failed === 0))
@@ -297,7 +330,7 @@ export async function uploadMemes(sql: SQL | null, message: MemeMessage, downloa
 	}
 }
 
-/** Whether a reacted message belongs to this feature. */
-export function isMemeMessage(message: Message | PartialMessage): boolean {
+/** Whether a reacted message is in the memes channel. */
+export function isInMemesChannel(message: Message | PartialMessage): boolean {
 	return message.channelId === MEME_CHANNEL_ID;
 }
