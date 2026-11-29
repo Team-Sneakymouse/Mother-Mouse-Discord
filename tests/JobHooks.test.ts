@@ -10,7 +10,7 @@ test("HTTP client uses exact claim/ack contract, secret, limit=1 and no redirect
 			calls.push({ url: String(url), init: init! });
 			return Response.json(String(url).endsWith("/claim") ? { items: [], hasMore: false } : { ok: true });
 		}) as typeof fetch;
-		const config = hooksConfig({ JOBBOARD_HOOKS_URL: "https://hooks.example", JOBBOARD_INTERNAL_SECRET: "test-secret", JOBBOARD_STATE_DIR: "/state" });
+		const config = hooksConfig({ JOBBOARD_HOOKS_URL: "https://hooks.example", JOBBOARD_INTERNAL_SECRET: "test-secret" });
 		const api = hooksApi(config, new AbortController().signal);
 		await api.claim();
 		await api.ack({ eventId: "1", leaseToken: "token", kind: "create", job: {} as any }, "123");
@@ -27,7 +27,7 @@ test("HTTP client uses exact claim/ack contract, secret, limit=1 and no redirect
 });
 test("HTTP client surfaces stale lease/config/server errors and malformed responses", async () => {
 	const original = globalThis.fetch;
-	const config = hooksConfig({ JOBBOARD_HOOKS_URL: "https://hooks.example", JOBBOARD_INTERNAL_SECRET: "test-secret", JOBBOARD_STATE_DIR: "/state" });
+	const config = hooksConfig({ JOBBOARD_HOOKS_URL: "https://hooks.example", JOBBOARD_INTERNAL_SECRET: "test-secret" });
 	const api = hooksApi(config, new AbortController().signal);
 	try {
 		for (const status of [401, 409, 503]) {

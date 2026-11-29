@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelType, type Client, type TextChannel } from "discord.js";
 import { EventEmitter } from "node:events";
-import { parseClaim, hooksConfig, hooksApi, type Claim } from "../src/JobHooks.ts";
-import Lom2JobBoard, { processJobClaim } from "../src/Lom2JobBoard.ts";
-import type { DeliveryStore } from "../src/JobDelivery.ts";
+import { parseClaim, hooksConfig, type Claim } from "../src/JobHooks.ts";
+import Lom2JobBoard, { processJobClaim, startPolling } from "../src/Lom2JobBoard.ts";
 const job = {
 	id: "abcdefghijklmno",
 	serverPort: 50001 as const,
@@ -21,26 +20,21 @@ const job = {
 	endTime: 0,
 	endReason: "",
 };
-const claim = (kind: "create" | "end" = "create"): Claim => ({
+const claim = (kind: "create" | "end" = "create", discordMessageId = ""): Claim => ({
 	eventId: "1",
 	leaseToken: "12345678-1234-1234-1234-123456789012",
 	kind,
-	job: { ...job, ...(kind === "end" ? { endTime: 2000 } : {}) },
+	job: { ...job, discordMessageId, ...(kind === "end" ? { endTime: 2000 } : {}) },
 });
 function fixture() {
 	const effects: string[] = [];
-	let known: string | undefined;
-	let reserved = false;
+	const acks: (string | undefined)[] = [];
 	let missing = false;
 	let sent: any;
 	let edited: any;
-	let acks = 0;
-	let failAck = false;
-	let historyOnly = false;
 	const message = {
 		id: "123",
 		author: { id: "bot" },
-		content: `[lom-job:${job.id}]`,
 		embeds: [{ title: "Job" }],
 		edit: async (data: any) => {
 			effects.push("edit");
@@ -53,8 +47,7 @@ function fixture() {
 	const channel = {
 		type: ChannelType.GuildText,
 		messages: {
-			fetch: async (input: any) => {
-				if (typeof input === "object") return new Map(known || historyOnly ? [[message.id, message]] : []);
+			fetch: async () => {
 				if (missing) throw Object.assign(Error("Unknown Message"), { code: 10008 });
 				return message;
 			},
@@ -65,25 +58,13 @@ function fixture() {
 			return message;
 		},
 	} as unknown as TextChannel;
-	const store: DeliveryStore = {
-		reserve: async () => {
-			if (reserved) return false;
-			reserved = true;
-			return true;
-		},
-		lookup: async () => known,
-		save: async (_id, id) => {
-			known = id;
-		},
-	};
-	const ack = async () => {
-		acks++;
-		if (failAck) throw Error("offline");
+	const ack = async (_item: Claim, id?: string) => {
+		acks.push(id);
 	};
 	return {
 		effects,
+		acks,
 		channel,
-		store,
 		ack,
 		get sent() {
 			return sent;
@@ -91,17 +72,8 @@ function fixture() {
 		get edited() {
 			return edited;
 		},
-		get acks() {
-			return acks;
-		},
-		set failAck(v: boolean) {
-			failAck = v;
-		},
 		set missing(v: boolean) {
 			missing = v;
-		},
-		set historyOnly(v: boolean) {
-			historyOnly = v;
 		},
 	};
 }
@@ -111,57 +83,62 @@ test("claim rejects foreign/legacy ports and malformed payloads", () => {
 	assert.equal(parseClaim({ items: [claim()], hasMore: false }).items.length, 1);
 	for (const input of [{}, { items: [], hasMore: 1 }, { items: [{}], hasMore: false }]) assert.throws(() => parseClaim(input));
 });
-test("HTTPS configuration fails closed without secret and durable state", () => {
+test("HTTPS configuration fails closed without secret", () => {
 	for (const env of [
 		{},
-		{ JOBBOARD_HOOKS_URL: "http://example.com", JOBBOARD_INTERNAL_SECRET: "s", JOBBOARD_STATE_DIR: "/state" },
-		{ JOBBOARD_HOOKS_URL: "https://example.com/path", JOBBOARD_INTERNAL_SECRET: "s", JOBBOARD_STATE_DIR: "/state" },
-		{ JOBBOARD_HOOKS_URL: "https://example.com", JOBBOARD_INTERNAL_SECRET: " ", JOBBOARD_STATE_DIR: "/state" },
-		{ JOBBOARD_HOOKS_URL: "https://example.com", JOBBOARD_INTERNAL_SECRET: "s", JOBBOARD_STATE_DIR: "relative" },
+		{ JOBBOARD_HOOKS_URL: "http://example.com", JOBBOARD_INTERNAL_SECRET: "s" },
+		{ JOBBOARD_HOOKS_URL: "https://example.com/path", JOBBOARD_INTERNAL_SECRET: "s" },
+		{ JOBBOARD_HOOKS_URL: "https://example.com", JOBBOARD_INTERNAL_SECRET: " " },
 	])
 		assert.throws(() => hooksConfig(env));
 });
-test("create preserves map/image/embed and marker; ack retry never resends", async () => {
+test("create posts embed with map and image, no marker text, and acks the message ID", async () => {
 	const f = fixture();
-	f.failAck = true;
-	await assert.rejects(processJobClaim(claim(), f.channel, f.store, f.ack, "bot"));
-	assert.equal(f.sent.content, `[lom-job:${job.id}]`);
+	await processJobClaim(claim(), f.channel, f.ack, "bot");
+	assert.equal(f.sent.content, undefined);
 	assert.match(f.sent.embeds[0].data.url, /worldname=world/);
 	assert.equal(f.sent.files[0].name, "posterIcon.png");
-	f.failAck = false;
-	await processJobClaim(claim(), f.channel, f.store, f.ack, "bot");
-	assert.deepEqual(f.effects, ["send"]);
-	assert.equal(f.acks, 2);
+	assert.deepEqual(f.acks, ["123"]);
 });
-test("create then end preserves ordering and expired attachment without map", async () => {
+test("create with a known message ID acks without reposting", async () => {
 	const f = fixture();
-	await processJobClaim(claim(), f.channel, f.store, f.ack, "bot");
-	await processJobClaim(claim("end"), f.channel, f.store, f.ack, "bot");
-	assert.deepEqual(f.effects, ["send", "edit"]);
+	await processJobClaim(claim("create", "123"), f.channel, f.ack, "bot");
+	assert.deepEqual(f.effects, []);
+	assert.deepEqual(f.acks, ["123"]);
+});
+test("end expires the message, keeping attachment and dropping map", async () => {
+	const f = fixture();
+	await processJobClaim(claim("end", "123"), f.channel, f.ack, "bot");
+	assert.deepEqual(f.effects, ["edit"]);
 	assert.equal(f.edited.embeds[0].data.url, undefined);
 	assert.equal(f.edited.embeds[0].data.thumbnail.url, "attachment://posterIcon.png");
 	assert.equal(f.edited.embeds[0].data.author.name, "Test (Expired)");
 });
+test("end without a message ID acks without Discord effects", async () => {
+	const f = fixture();
+	await processJobClaim(claim("end"), f.channel, f.ack, "bot");
+	assert.deepEqual(f.effects, []);
+	assert.deepEqual(f.acks, [undefined]);
+});
 test("deleted and already missing end messages acknowledge without repost", async () => {
 	const f = fixture();
-	const item = claim("end");
-	item.job.discordMessageId = "123";
+	const item = claim("end", "123");
 	item.job.endReason = "deleted";
-	await processJobClaim(item, f.channel, f.store, f.ack, "bot");
+	await processJobClaim(item, f.channel, f.ack, "bot");
 	assert.deepEqual(f.effects, ["delete"]);
 	f.missing = true;
-	await processJobClaim(item, f.channel, f.store, f.ack, "bot");
-	assert.equal(f.acks, 2);
+	await processJobClaim(item, f.channel, f.ack, "bot");
+	assert.equal(f.acks.length, 2);
 	assert.deepEqual(f.effects, ["delete"]);
 });
 test("foreign job and stopped lifecycle cannot perform Discord effects", async () => {
 	const f = fixture();
 	const item = claim();
 	(item.job as any).serverPort = 0;
-	await assert.rejects(processJobClaim(item, f.channel, f.store, f.ack, "bot"));
+	await assert.rejects(processJobClaim(item, f.channel, f.ack, "bot"));
 	assert.deepEqual(f.effects, []);
 	await assert.rejects(
-		processJobClaim(claim(), f.channel, f.store, f.ack, "bot", () => {
+		processJobClaim(claim(), f.channel, f.ack, "bot", () => {
 			throw Error("Stopped");
 		}),
 	);
@@ -171,27 +148,38 @@ test("startup configuration failure is explicit even for an already-ready client
 	const client = Object.assign(new EventEmitter(), { isReady: () => true }) as unknown as Client;
 	assert.throws(() => Lom2JobBoard(client, {}));
 });
-
 test("stop before Discord readiness removes startup handler without claims", async () => {
 	const client = Object.assign(new EventEmitter(), { isReady: () => false }) as unknown as Client;
-	const stop = Lom2JobBoard(client, {
-		JOBBOARD_HOOKS_URL: "https://hooks.example",
-		JOBBOARD_INTERNAL_SECRET: "secret",
-		JOBBOARD_STATE_DIR: "/unused-test-state",
-	});
+	const stop = Lom2JobBoard(client, { JOBBOARD_HOOKS_URL: "https://hooks.example", JOBBOARD_INTERNAL_SECRET: "secret" });
 	assert.equal(client.listenerCount("clientReady"), 1);
 	await stop();
 	assert.equal(client.listenerCount("clientReady"), 0);
 	(client as unknown as EventEmitter).emit("clientReady");
 });
-
-test("marker recovered from bounded history is durably remembered before ack", async () => {
-	const f = fixture();
-	f.historyOnly = true;
-	f.failAck = true;
-	await assert.rejects(processJobClaim(claim(), f.channel, f.store, f.ack, "bot"));
-	f.historyOnly = false;
-	f.failAck = false;
-	await processJobClaim(claim(), f.channel, f.store, f.ack, "bot");
-	assert.deepEqual(f.effects, []);
+test("polls never overlap, failure retries, and stop cancels future polling", async () => {
+	let resolve!: () => void;
+	let calls = 0;
+	let finished = 0;
+	const stop = startPolling(
+		async () => {
+			calls++;
+			await new Promise<void>((r) => {
+				resolve = r;
+			});
+			finished++;
+		},
+		() => {},
+		5,
+	);
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(calls, 1);
+	resolve();
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(calls, 2);
+	const done = stop();
+	resolve();
+	await done;
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(calls, 2);
+	assert.equal(finished, 2);
 });

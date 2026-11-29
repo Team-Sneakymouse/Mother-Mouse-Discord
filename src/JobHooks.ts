@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { isAbsolute } from "node:path";
 const jobSchema = z.object({
 	id: z.string().regex(/^[a-z0-9]{15}$/),
 	serverPort: z.literal(50001),
@@ -28,9 +27,8 @@ export function hooksConfig(env: NodeJS.ProcessEnv = process.env) {
 	if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/")
 		throw Error("JOBBOARD_HOOKS_URL must be credential-free HTTPS");
 	const secret = env.JOBBOARD_INTERNAL_SECRET?.trim();
-	const stateDir = env.JOBBOARD_STATE_DIR;
-	if (!secret || !stateDir || !isAbsolute(stateDir)) throw Error("Jobboard requires internal secret and absolute durable JOBBOARD_STATE_DIR");
-	return { url: url.origin, secret, stateDir };
+	if (!secret) throw Error("Jobboard requires JOBBOARD_INTERNAL_SECRET");
+	return { url: url.origin, secret };
 }
 export function hooksApi(config: ReturnType<typeof hooksConfig>, signal: AbortSignal) {
 	async function request(path: string, body: unknown) {
