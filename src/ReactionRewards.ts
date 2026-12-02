@@ -25,7 +25,7 @@ export function redGemRewardMail(messageId: string, recipientUuid: string): Rewa
 		note: `<i:false><white>You earned a <red>RED GEM</red> in the
 <i:false><white><light_purple>r<aqua>a</aqua>w<aqua>b</aqua>.<aqua>t</aqua>v</light_purple> Discord server and
 <i:false><white>received <dark_red><b><red>100 Dragon Coins</red></b></dark_red>!`,
-		rewards: [{ type: "command", command: `ms cast as {player} mail-redGemReward` }],
+		rewards: [{ type: "command", command: "dragoncoins give {player} redgem" }],
 	};
 }
 
