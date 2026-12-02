@@ -62,7 +62,7 @@ test("a red gem mails 100 Dragon Coins to the author's main account, keyed by th
 	assert.equal(sent[0].recipientUuid, MAIN.uuid);
 	assert.equal(sent[0].senderName, "<gold>Grand Paladin Order</gold>");
 	assert.match(sent[0].note, /100 Dragon Coins/);
-	assert.deepEqual(sent[0].rewards, [{ type: "command", command: "ms cast as {player} mail-redGemReward" }]);
+	assert.deepEqual(sent[0].rewards, [{ type: "command", command: "dragoncoins give {player} redgem" }]);
 	assert.equal(settingsUpdates.length, 1);
 	assert.equal(settingsUpdates[0][0], "p6989yx87943q9y");
 });

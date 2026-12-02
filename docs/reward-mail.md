@@ -7,8 +7,11 @@ SneakyMail's PostgreSQL function `sneakymail.send` ([Team-Sneakymouse/SneakyMail
 `PGHOST`; then no mail is sent and the features log why).
 
 - The role needs `EXECUTE` on `sneakymail.send`; the role that owns SneakyMail's objects has it.
-- Rewards are console commands, `[{"type":"command","command":"ms cast as {player} <spell>"}]`, sent to the
-  Minecraft account's UUID. Mail does not expire.
+- Rewards are console commands, `[{"type":"command","command":"..."}]`, sent to the Minecraft account's UUID.
+  SneakyMail replaces `{player}` with the player's name when the mail is claimed. Mail does not expire.
+  - The red gem runs `dragoncoins give {player} redgem`
+    ([Team-Sneakymouse/SneakyDragonCoins](https://github.com/Team-Sneakymouse/SneakyDragonCoins): 100 Dragon Coins).
+  - Leaderboard places run `ms cast as {player} <spell>` with the spells from the leaderboard reward config.
 
 ## Source keys
 
