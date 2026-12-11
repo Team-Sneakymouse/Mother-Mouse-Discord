@@ -25,13 +25,11 @@ pocketbase.autoCancellation(false);
 const client = new Client({
 	intents: [
 		GatewayIntentBits.DirectMessages,
-		GatewayIntentBits.DirectMessageTyping,
 		GatewayIntentBits.Guilds,
 		GatewayIntentBits.GuildPresences,
 		GatewayIntentBits.GuildMembers,
 		GatewayIntentBits.GuildMessages,
 		GatewayIntentBits.GuildMessageReactions,
-		GatewayIntentBits.GuildMessageTyping,
 		GatewayIntentBits.GuildVoiceStates,
 		GatewayIntentBits.MessageContent,
 	],
@@ -83,9 +81,6 @@ import PronounRoles from "./PronounRoles.js";
 
 // Manage permissions for the stage chat channel
 import VoiceChannelVisibility from "./VoiceChannelVisibility.js";
-
-// Too Slow meme in DMs
-import TooSlow from "./TooSlow.js";
 
 // Allow users to pin messages
 import UserPins from "./UserPins.js";
@@ -220,7 +215,6 @@ if (process.env.PRODUCTION === "TRUE") {
 	PronounRoles(client, pocketbase);
 	MediaEmbed(client);
 	VoiceChannelVisibility(client);
-	TooSlow(client);
 	UserPins(client, pocketbase);
 	MemeResponsibly(client);
 	// GitlabIssues(client, server, gitlab);
