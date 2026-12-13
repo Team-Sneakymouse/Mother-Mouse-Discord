@@ -181,9 +181,6 @@ import LeaderboardRewards from "./LeaderboardRewards.js";
 // Reaction Rewards
 import ReactionRewards from "./ReactionRewards.js";
 
-// PatchnoteForwarding
-import PatchnoteForwarding from "./PatchnoteForwarding.js";
-
 // DonationBarPosting
 import DonationBarPosting from "./DonationBarPosting.js";
 
@@ -249,7 +246,6 @@ if (process.env.PRODUCTION === "TRUE") {
 	// SEPromo(client, pocketbase);
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
 	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
-	PatchnoteForwarding(client);
 	DonationBarPosting(client, pocketbase);
 	StreamManager(client, pocketbase);
 	BuildTeamManagement(client);
