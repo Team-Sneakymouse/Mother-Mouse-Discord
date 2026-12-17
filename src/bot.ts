@@ -194,6 +194,7 @@ import BuildTeamManagement from "./BuildTeamManagement.js";
 import RatsRoleAssignment from "./RatsRoleAssignment.js";
 
 import PluginUpdates from "./PluginUpdates.js";
+import Staging from "./Staging/index.js";
 import GithubPrStatus from "./GithubPrStatus.js";
 import TodoList from "./Todo.js";
 import ReleaseChecklist from "./ReleaseChecklist/index.js";
@@ -251,6 +252,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	BuildTeamManagement(client);
 	RatsRoleAssignment(client);
 	PluginUpdates(client);
+	Staging(client);
 	GithubPrStatus(client);
 	TodoList(client, pocketbase);
 	ReleaseChecklist(client);

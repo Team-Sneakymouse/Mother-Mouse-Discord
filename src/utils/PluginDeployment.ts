@@ -1,7 +1,8 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 
-const MAVEN = "https://maven.sneakyrp.com";
-const GROUP = "io/github/team-sneakymouse";
+export const MAVEN = "https://maven.sneakyrp.com";
+/** The in-house group's Maven path. */
+export const GROUP = "io/github/team-sneakymouse";
 const UPDATE_FOLDER = "/plugins/.update";
 const announcementTime = new Intl.DateTimeFormat("en-US", { timeZone: "America/Toronto", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 const parser = new XMLParser({ ignoreAttributes: true, parseTagValue: false, processEntities: false });
@@ -28,7 +29,7 @@ export type MavenOptions = { username?: string; password?: string; repository?: 
 type Listing<T> = { data: { attributes: T }[]; meta?: { pagination?: { current_page: number; total_pages: number } } };
 type RemoteFile = { name: string; is_file: boolean; size: number };
 
-function segment(value: string): string {
+export function segment(value: string): string {
 	if (!/^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/.test(value)) throw new Error("Invalid Maven path segment");
 	return encodeURIComponent(value);
 }
@@ -36,6 +37,19 @@ function segment(value: string): string {
 /** Maven settings from environment variables; pass `process.env` where the service is constructed. */
 export function mavenOptions(env: Record<string, string | undefined>): MavenOptions {
 	return { username: env.MAVEN_USERNAME, password: env.MAVEN_PASSWORD, repository: env.MAVEN_REPOSITORY };
+}
+
+/** The repository the in-house group is read from, `releases` by default. */
+export function mavenRepository(maven: MavenOptions): string {
+	const repository = maven.repository || "releases";
+	// The message leaves the value out, in case a secret was put in the wrong variable.
+	if (!/^[A-Za-z0-9_-]+$/.test(repository)) throw new Error("MAVEN_REPOSITORY must be a single path segment of letters, digits, _ or -");
+	return repository;
+}
+
+/** Basic credentials for the Maven server only; undefined reads anonymously. */
+export function mavenAuthorization(maven: MavenOptions): string | undefined {
+	if (maven.username && maven.password) return `Basic ${Buffer.from(`${maven.username}:${maven.password}`).toString("base64")}`;
 }
 
 export function parseXml(xml: string): any {
@@ -120,10 +134,8 @@ export class PluginDeployment {
 		const url = new URL(host);
 		if (url.protocol !== "https:") throw new Error("PELICAN_API_HOST must use HTTPS");
 		this.host = host.replace(/\/+$/, "");
-		this.repository = maven.repository || "releases";
-		// The message leaves the value out, in case a secret was put in the wrong variable.
-		if (!/^[A-Za-z0-9_-]+$/.test(this.repository)) throw new Error("MAVEN_REPOSITORY must be a single path segment of letters, digits, _ or -");
-		if (maven.username && maven.password) this.mavenAuthorization = `Basic ${Buffer.from(`${maven.username}:${maven.password}`).toString("base64")}`;
+		this.repository = mavenRepository(maven);
+		this.mavenAuthorization = mavenAuthorization(maven);
 	}
 
 	private async get(url: string, init: RequestInit = {}): Promise<Response> {
