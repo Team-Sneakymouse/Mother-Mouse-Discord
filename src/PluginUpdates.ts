@@ -9,7 +9,8 @@ import {
 	PermissionFlagsBits,
 	SlashCommandBuilder,
 } from "discord.js";
-import { compatible, mavenOptions, PluginDeployment } from "./utils/PluginDeployment.js";
+import { managedServersFromEnv } from "./utils/LomRelease.js";
+import { compatible, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
 import { parseRoute, pending, PREFIX, readState, renderState, selectArtifacts, type UpdateState } from "./utils/PluginUpdateMessage.js";
 
@@ -55,7 +56,17 @@ function snapshot(message: Message) {
 
 export class PluginUpdatesController {
 	private messages = new Set<string>();
-	constructor(private service: () => PluginDeployment = deployment) {}
+	/** `managed` names the servers lom-release applies to; it throws when they can't be read, so nothing is offered. */
+	constructor(
+		private service: () => PluginDeployment = deployment,
+		private managed: () => Promise<Set<string>> = managedServersFromEnv,
+	) {}
+
+	/** Servers to offer: never one lom-release manages, whose jars only change through /staging. */
+	private async servers(service: PluginDeployment): Promise<Server[]> {
+		const [servers, managed] = await Promise.all([service.servers(), this.managed()]);
+		return servers.filter((server) => !managed.has(server.identifier));
+	}
 
 	async command(interaction: ChatInputCommandInteraction): Promise<void> {
 		// Discord authorizes slash command delivery, including server command permission overrides.
@@ -65,7 +76,7 @@ export class PluginUpdatesController {
 		}
 		await interaction.deferReply();
 		try {
-			const servers = await this.service().servers();
+			const servers = await this.servers(this.service());
 			if (!servers.length) throw new Error("No accessible servers have Lords of Minecraft in their description");
 			await interaction.editReply(renderState({ owner: interaction.user.id, stage: "servers", page: 0, selected: [], completed: [] }, servers));
 		} catch (error) {
@@ -103,7 +114,7 @@ export class PluginUpdatesController {
 				}
 				const service = this.service();
 				if (route.action === "reset") {
-					const servers = await service.servers();
+					const servers = await this.servers(service);
 					if (!servers.length) throw new Error("No accessible servers have Lords of Minecraft in their description");
 					await message.edit(renderState({ owner: state.owner, stage: "servers", page: 0, selected: [], completed: [] }, servers));
 					return;
@@ -114,7 +125,7 @@ export class PluginUpdatesController {
 				}
 				if (state.stage === "upload") throw new Error("Use Retry remaining to continue this deployment");
 				if (state.stage === "servers") {
-					const servers = await service.servers();
+					const servers = await this.servers(service);
 					if (route.action === "server" && interaction.isStringSelectMenu()) {
 						const server = servers.find((item) => item.identifier === interaction.values[0]);
 						if (!server) throw new Error("Selected server is no longer in scope");
@@ -138,7 +149,7 @@ export class PluginUpdatesController {
 						interaction.values,
 					);
 				} else this.navigate(state, route.action);
-				const [servers, catalog] = await Promise.all([service.servers(), service.catalog()]);
+				const [servers, catalog] = await Promise.all([this.servers(service), service.catalog()]);
 				const server = servers.find((item) => item.identifier === state.server?.identifier);
 				if (!server) throw new Error("Selected server is no longer in scope");
 				const artifacts = catalog.artifacts.filter((artifact) => compatible(artifact.types, server));
@@ -172,6 +183,8 @@ export class PluginUpdatesController {
 	private async upload(message: Message, state: UpdateState, service: PluginDeployment, interaction: MessageComponentInteraction): Promise<void> {
 		if (!state.server || !pending(state).length) throw new Error("Select at least one unfinished release");
 		const server = state.server.identifier;
+		// A message created before lom-release took over the server can still hold it.
+		if ((await this.managed()).has(server)) throw new Error(`${state.server.name} is managed by lom-release; change its plugins with /staging.`);
 		const release = acquireDeploymentLock(server);
 		if (!release) throw new Error("Another deployment is already running for this server");
 		try {
