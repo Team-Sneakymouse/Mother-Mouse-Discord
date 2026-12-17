@@ -80,6 +80,19 @@ queue, so replaying an event after a bot restart can create another message.
 Terminal failures are logged. Use `/plugins update` to deploy manually after
 fixing a failed delivery, or publish a new artifact event.
 
+## Servers managed by lom-release
+
+`/plugins update` never offers a server whose plugin jars
+[lom-release](https://github.com/Team-Sneakymouse/lom-release) manages (Staging, see
+[`/staging`](staging.md)): such a jar would be drift there and fail the next run. The bot reads
+lom-release's `servers/*.txt` overlays on `main` through the GitHub API with `GITHUB_TOKEN`,
+collects their `server <identifier>` lines, and leaves those servers out of the server menu, the
+reset and the release menu. It checks again right before uploading, because an older deployment
+message can still hold such a server. If the overlays can't be read (no `GITHUB_TOKEN`, or GitHub
+refuses), `/plugins update` refuses with that reason instead of offering servers that might be
+managed. The token needs **Contents: Read** on lom-release. Automatic dev-server deployments don't
+read the overlays.
+
 ## Velocity plugins
 
 `/plugins update` also deploys POMs whose type list includes `velocity-plugin`.

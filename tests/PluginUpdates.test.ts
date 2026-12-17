@@ -24,6 +24,8 @@ const makeActionRow = (data: APIActionRowComponent<APIComponentInMessageActionRo
 	new (ActionRow as unknown as new (data: APIActionRowComponent<APIComponentInMessageActionRow>) => ActionRow<MessageActionRowComponent>)(data);
 
 const owner = "123456789012345678";
+/** No server is managed by lom-release. */
+const unmanaged = async () => new Set<string>();
 const artifacts: Artifact[] = Array.from({ length: 30 }, (_, index) => ({
 	id: `Plugin${index}`,
 	version: "2026.10.12",
@@ -107,6 +109,9 @@ function command(guildId: string | null = "391355330241757205") {
 		async reply(payload: any) {
 			replies.push(payload);
 		},
+		async followUp(payload: any) {
+			replies.push(payload);
+		},
 		async editReply(payload: ReturnType<typeof renderState>) {
 			edits.push(payload);
 		},
@@ -117,7 +122,7 @@ function command(guildId: string | null = "391355330241757205") {
 test("Discord-authorized delivered command accepts non-admin member permissions", async () => {
 	const service = { servers: async () => [state().server!] } as unknown as PluginDeployment;
 	const event = command();
-	await new PluginUpdatesController(() => service).command(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).command(event.interaction);
 	assert.equal(event.interaction.deferred, true);
 	assert.deepEqual(event.replies, []);
 	assert.deepEqual(readState(message(event.edits[0]).result), { owner, stage: "servers", page: 0, selected: [], completed: [] });
@@ -151,7 +156,7 @@ for (const stage of ["servers", "select", "upload", "finished"] as const) {
 			},
 		} as unknown as PluginDeployment;
 		const event = click(target.result, customId(selection, "reset"));
-		await new PluginUpdatesController(() => service).component(event.interaction);
+		await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 		assert.deepEqual(event.replies, []);
 		assert.equal(listings, 1);
 		assert.deepEqual(readState(target.result), { owner, stage: "servers", page: 0, selected: [], completed: [] });
@@ -174,7 +179,7 @@ for (const failure of ["empty", "error"]) {
 			},
 		} as unknown as PluginDeployment;
 		const event = click(target.result, customId(selection, "reset"));
-		await new PluginUpdatesController(() => service).component(event.interaction);
+		await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 		assert.match(event.replies[0].content, failure === "error" ? /Server listing unavailable/ : /No accessible servers/);
 		assert.deepEqual(readState(target.result), selection);
 		assert.equal(target.edits.length, 0);
@@ -214,7 +219,7 @@ test("retry migrates an existing deployment message and skips its recorded succe
 		},
 	} as unknown as PluginDeployment;
 	const event = click(target.result, customId(selection, "retry"));
-	await new PluginUpdatesController(() => service).component(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 	assert.deepEqual(event.replies, []);
 	assert.deepEqual(deployed, ["Plugin1"]);
 	assert.deepEqual(pendingIds(readState(target.result)), []);
@@ -273,7 +278,7 @@ test("uploads deploy the pinned versions", async () => {
 			return artifacts[0];
 		},
 	} as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(selection, "upload")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "upload")).interaction);
 	assert.deepEqual(calls, [
 		["abcdefgh", "Plugin0", { version: "2026.10.10-55ed6ac7430e" }],
 		["abcdefgh", "Plugin1", { version: undefined }],
@@ -285,11 +290,13 @@ test("a new controller continues an old message and preserves selections while p
 	selection.selected = pinned("Plugin0");
 	const target = message(renderState(selection, [], artifacts));
 	const service = { servers: async () => [backend], catalog: async () => ({ artifacts, failures: [] }) } as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(selection, "next")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "next")).interaction);
 	const restored = readState(target.result);
 	assert.equal(restored.page, 1);
 	assert.deepEqual(restored.selected, pinned("Plugin0"));
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(restored, "artifacts"), ["Plugin28@2026.10.12"]).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(
+		click(target.result, customId(restored, "artifacts"), ["Plugin28@2026.10.12"]).interaction,
+	);
 	assert.deepEqual(readState(target.result).selected, pinned("Plugin0", "Plugin28"));
 });
 
@@ -308,7 +315,7 @@ test("retry skips recorded successes and persists each new success before starti
 			return { ...artifacts.find((artifact) => artifact.id === id)!, version: "new-release" };
 		},
 	} as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(selection, "retry")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "retry")).interaction);
 	assert.deepEqual(deployed, ["Plugin1", "Plugin2"]);
 	assertResetControl(target.result);
 	assert.ok(target.result.embeds[0].fields.some((field) => field.value.includes("✅ `Plugin1 2026.10.12`")));
@@ -325,7 +332,7 @@ test("failed releases remain retryable after a new controller is created", async
 		},
 	} as unknown as PluginDeployment;
 	const initialClick = click(target.result, customId(selection, "upload"));
-	await new PluginUpdatesController(() => first).component(initialClick.interaction);
+	await new PluginUpdatesController(() => first, unmanaged).component(initialClick.interaction);
 	const restored = readState(target.result);
 	assert.deepEqual(pendingIds(restored), ["Plugin1"]);
 	assert.equal(initialClick.replies[0].flags, 64);
@@ -336,7 +343,7 @@ test("failed releases remain retryable after a new controller is created", async
 			return artifacts[1];
 		},
 	} as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => second).component(click(target.result, customId(restored, "retry")).interaction);
+	await new PluginUpdatesController(() => second, unmanaged).component(click(target.result, customId(restored, "retry")).interaction);
 	assert.deepEqual(deployed, ["Plugin1"]);
 });
 
@@ -352,7 +359,7 @@ test("retry after an upload but before recording success repeats that artifact",
 			return artifacts[0];
 		},
 	} as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(selection, "retry")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "retry")).interaction);
 	assert.equal(calls, 1);
 	assertResetControl(target.result);
 });
@@ -377,11 +384,11 @@ test("failure to persist an upload stops the batch and the next controller retri
 			return artifacts.find((artifact) => artifact.id === id)!;
 		},
 	} as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(selection, "upload")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "upload")).interaction);
 	assert.deepEqual(deployed, ["Plugin0"]);
 	const restored = readState(target.result);
 	assert.deepEqual(pendingIds(restored), ["Plugin0", "Plugin1"]);
-	await new PluginUpdatesController(() => service).component(click(target.result, customId(restored, "retry")).interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(restored, "retry")).interaction);
 	assert.deepEqual(deployed, ["Plugin0", "Plugin0", "Plugin1"]);
 });
 
@@ -404,7 +411,7 @@ test("unchanged controls remain usable when fetched message JSON has different p
 	clicked.result.fetch = async () => fetched.result;
 	const event = click(clicked.result, customId(selection, "next"));
 	const service = { servers: async () => [backend], catalog: async () => ({ artifacts, failures: [] }) } as unknown as PluginDeployment;
-	await new PluginUpdatesController(() => service).component(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 	assert.deepEqual(event.replies, []);
 	assert.equal(readState(fetched.result).page, 1);
 });
@@ -437,7 +444,7 @@ for (const action of ["server", "reset"]) {
 			servers: async () => servers,
 			catalog: async () => ({ artifacts, failures: [] }),
 		} as unknown as PluginDeployment;
-		await new PluginUpdatesController(() => service).component(event.interaction);
+		await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 		assert.deepEqual(event.replies, []);
 		if (action === "server") assert.equal(readState(fetched.result).server?.identifier, "abcdefgh");
 		else assert.deepEqual(readState(fetched.result), selection);
@@ -511,7 +518,7 @@ test("message lock rejects concurrent retries and server lock rejects another me
 			return artifacts[0];
 		},
 	} as unknown as PluginDeployment;
-	const controller = new PluginUpdatesController(() => service);
+	const controller = new PluginUpdatesController(() => service, unmanaged);
 	const uploading = controller.component(click(target.result, customId(selection, "upload")).interaction);
 	await startedPromise;
 	const retry = click(target.result, customId(readState(target.result), "retry"));
@@ -534,7 +541,7 @@ test("a fresh controller accepts persistent controls from the non-admin owner", 
 	const target = message(renderState(selection, [], artifacts));
 	const service = { servers: async () => [backend], catalog: async () => ({ artifacts, failures: [] }) } as unknown as PluginDeployment;
 	const event = click(target.result, customId(selection, "next"), [], owner, { has: () => false });
-	await new PluginUpdatesController(() => service).component(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 	assert.deepEqual(event.replies, []);
 	assert.equal(event.interaction.deferred, true);
 	assert.equal(readState(target.result).page, 1);
@@ -606,7 +613,7 @@ test("the release menu only offers releases compatible with the selected server"
 			catalog: async () => ({ artifacts: mixed, failures: [] }),
 		} as unknown as PluginDeployment;
 		const event = click(target.result, customId(state(), "next"));
-		await new PluginUpdatesController(() => service).component(event.interaction);
+		await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 		assert.deepEqual(event.replies, []);
 		const menu = target.edits.at(-1)!.components[0].toJSON() as any;
 		assert.deepEqual(
@@ -635,7 +642,7 @@ test("release options mark exact versions installed or staged, older versions an
 		},
 	} as unknown as PluginDeployment;
 	const event = click(target.result, customId(state(), "artifacts"), ["Plugin3@2026.10.12"]);
-	await new PluginUpdatesController(() => service).component(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 	assert.deepEqual(event.replies, []);
 	assert.equal(checked[0].length, artifacts.length);
 	const options = (target.edits.at(-1)!.components[0].toJSON() as any).components[0].options;
@@ -662,8 +669,57 @@ test("a failed presence check still renders the release menu without markers", a
 		},
 	} as unknown as PluginDeployment;
 	const event = click(target.result, customId(state(), "next"));
-	await new PluginUpdatesController(() => service).component(event.interaction);
+	await new PluginUpdatesController(() => service, unmanaged).component(event.interaction);
 	assert.deepEqual(event.replies, []);
 	const options = (target.edits.at(-1)!.components[0].toJSON() as any).components[0].options;
 	assert.ok(options.every((option: any) => option.emoji === undefined));
+});
+
+const staging = { identifier: "34ce83c2", name: "Staging", description: "Lords of Minecraft" };
+const managed = async () => new Set([staging.identifier]);
+
+test("servers lom-release manages are never offered, from the command, reset or the server menu", async () => {
+	const service = { servers: async () => [backend, staging] } as unknown as PluginDeployment;
+	const event = command();
+	await new PluginUpdatesController(() => service, managed).command(event.interaction);
+	const offered = JSON.stringify(event.edits[0].components);
+	assert.match(offered, /abcdefgh/);
+	assert.doesNotMatch(offered, /34ce83c2/);
+
+	const selection: UpdateState = { owner, stage: "servers", page: 0, selected: [], completed: [] };
+	const target = message(renderState(selection, [backend, staging]));
+	const pick = click(target.result, customId(selection, "server"), [staging.identifier]);
+	await new PluginUpdatesController(() => service, managed).component(pick.interaction);
+	assert.match(pick.replies[0].content, /no longer in scope/);
+	assert.equal(target.edits.length, 0);
+
+	await new PluginUpdatesController(() => service, managed).component(click(target.result, customId(selection, "reset")).interaction);
+	assert.doesNotMatch(JSON.stringify(target.result.components), /34ce83c2/);
+});
+
+test("unreadable lom-release overlays refuse to list servers instead of offering possibly managed ones", async () => {
+	const service = { servers: async () => [backend, staging] } as unknown as PluginDeployment;
+	const event = command();
+	const unreadable = async () => {
+		throw new Error("Mother Mouse can't check which servers lom-release manages (GitHub refused the request (HTTP 401)). No server is offered.");
+	};
+	await new PluginUpdatesController(() => service, unreadable).command(event.interaction);
+	assert.deepEqual(event.edits, [{ content: "Deployment stopped due to error.", components: [] }]);
+	assert.match(event.replies[0].content, /No server is offered/);
+});
+
+test("an upload from an older message re-checks that lom-release does not manage the server", async () => {
+	const selection = state();
+	selection.server = { identifier: staging.identifier, name: staging.name };
+	selection.selected = pinned("Plugin0");
+	const target = message(renderState(selection, [], artifacts));
+	const service = {
+		async deploy() {
+			assert.fail("A managed server must not receive uploads");
+		},
+	} as unknown as PluginDeployment;
+	const event = click(target.result, customId(selection, "upload"));
+	await new PluginUpdatesController(() => service, managed).component(event.interaction);
+	assert.match(event.replies[0].content, /managed by lom-release/);
+	assert.equal(target.edits.length, 0);
 });
