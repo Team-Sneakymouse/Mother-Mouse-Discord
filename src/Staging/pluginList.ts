@@ -2,7 +2,6 @@
 
 export const IN_HOUSE = "io.github.team-sneakymouse";
 export const THIRD_PARTY = "com.sneakyrp.thirdparty";
-export type Group = typeof IN_HOUSE | typeof THIRD_PARTY;
 export type Entry = { group: string; artifact: string; version: string; line: number };
 /** The edited text and the version the line had before, if any. */
 export type Edit = { text: string; previous?: string };

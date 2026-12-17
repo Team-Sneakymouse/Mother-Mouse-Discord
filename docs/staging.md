@@ -44,7 +44,7 @@ The bot commits to lom-release `main` through the GitHub contents API, with the 
 An update changes only the coordinate on the plugin's line, an add inserts one line at its
 case-insensitive sorted place within its group, and a remove deletes the one line; every other line,
 comment and blank line stays as it was. If `main` moved in the meantime, the bot reads the file
-again and re-applies the change, up to five times. If the file already says what was asked by
+again and re-applies the change, up to five times, waiting a little longer before each retry. If the file already says what was asked by
 then, nothing is committed and the reply says so.
 
 The commit message names the change (`SneakyMisc 2026.12.17-aaa → 2026.12.18-bbb`,
@@ -65,10 +65,11 @@ after the interaction's 15 minutes. When the run finishes, the message shows:
   and up to ten of the differences.
 - When the job failed before the tool reported (for example while fetching secrets), **FAILED**
   with the failed job and step.
-- When the run was cancelled because a later push superseded it, a note saying so, and the outcome
-  of the newest later push run on `main`, which includes the change.
+- When the run was cancelled (usually because a newer run queued behind it: GitHub cancels the
+  older pending run in the workflow's concurrency group), a note saying so, and the outcome of the
+  newest later run on `main`, which includes the change.
 
-The bot stops following after 60 minutes and says to use `/staging status`. Following lives in
+The bot stops following after two hours and says to use `/staging status`. Following lives in
 memory only: a bot restart drops it, and the message keeps its last state. `/staging status` shows
 the outcome then.
 

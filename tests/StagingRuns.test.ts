@@ -85,7 +85,7 @@ test("a run that fails before the release tool reports names the failed job and 
 	assert.match(text, /runs\/6/);
 });
 
-test("a run cancelled by a later push hands over to the newest later run on main", async () => {
+test("a cancelled run hands over to the newest later run on main", async () => {
 	const updates: string[] = [];
 	const queries: Record<string, string>[] = [];
 	const github = {
@@ -105,9 +105,9 @@ test("a run cancelled by a later push hands over to the newest later run on main
 		},
 		now: () => clock,
 	});
-	assert.deepEqual(queries, [{ head_sha: "mine" }, { branch: "main", event: "push" }]);
+	assert.deepEqual(queries, [{ head_sha: "mine" }, { branch: "main" }]);
 	assert.equal(updates.length, 1);
-	assert.match(updates[0], /run #10\].*was cancelled: a later push superseded it\. Following \[run #12\]/);
+	assert.match(updates[0], /run #10\].*was cancelled\. Following \[run #12\]/);
 	assert.match(updates[0], /✅ \*\*OK\*\*: applied the plan/);
 });
 

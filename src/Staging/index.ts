@@ -94,6 +94,7 @@ export async function commitChange(
 	github: Pick<Github, "file" | "write">,
 	change: Change,
 	body: string,
+	pause: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<{ commit: Commit; edit: Subject } | undefined> {
 	for (let attempt = 1; ; attempt++) {
 		const file = await github.file(PLUGIN_LIST);
@@ -104,6 +105,8 @@ export async function commitChange(
 		} catch (error) {
 			if (!(error instanceof ConflictError) || attempt >= ATTEMPTS) throw error;
 		}
+		// GitHub can serve the old file briefly after a competing commit.
+		await pause(attempt * 1_000);
 	}
 }
 

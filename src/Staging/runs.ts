@@ -87,11 +87,11 @@ function wait(ms: number): Promise<void> {
 
 /**
  * Follows the Staging run of a commit until it finishes, calling `update` with a status text whenever it changes.
- * A run cancelled because a later push superseded it hands over to the newest later push run on main, which includes the
- * commit. Gives up after `limit` milliseconds; a failing `update` (the message is gone) rejects.
+ * A cancelled run (usually superseded: a newer queued run cancels a pending one) hands over to the newest later run on
+ * main, which includes the commit because main only moves forward. Gives up after `limit` milliseconds; a failing `update` (the message is gone) rejects.
  */
 export async function followRun(github: RunReader, sha: string, update: (status: string) => Promise<void>, options: FollowOptions = {}): Promise<void> {
-	const { sleep = wait, now = Date.now, interval = 20_000, limit = 60 * 60_000 } = options;
+	const { sleep = wait, now = Date.now, interval = 20_000, limit = 2 * 60 * 60_000 } = options;
 	const deadline = now() + limit;
 	const notes: string[] = [];
 	let shown = "";
@@ -114,11 +114,11 @@ export async function followRun(github: RunReader, sha: string, update: (status:
 			else {
 				if (run.conclusion === "cancelled") {
 					const current = run;
-					const later = (await github.runs({ branch: "main", event: "push" }))
+					const later = (await github.runs({ branch: "main" }))
 						.filter((item) => item.run_number > current.run_number)
 						.sort((a, b) => b.run_number - a.run_number)[0];
 					if (later) {
-						notes.push(`${runLink(current)} was cancelled: a later push superseded it. Following ${runLink(later)}, which includes this change.`);
+						notes.push(`${runLink(current)} was cancelled. Following ${runLink(later)}, the newest later run on main, which includes this change.`);
 						run = later;
 						continue;
 					}

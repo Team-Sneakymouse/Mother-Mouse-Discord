@@ -96,6 +96,7 @@ test("a conflict re-reads plugins.txt and re-applies the change on top of the ot
 			return edit && { ...edit, subject: `SneakyMisc ${edit.previous} → 2` };
 		},
 		"body",
+		async () => {},
 	);
 	assert.equal(result?.edit.subject, "SneakyMisc 2026.12.17-aaa → 2");
 	assert.equal(state.writes.length, 1);
@@ -114,8 +115,13 @@ test("commits give up after five conflicts", async () => {
 		},
 	};
 	const change = (text: string) => ({ text: `${text}x`, subject: "x" });
-	await assert.rejects(commitChange(github, change, "body"), ConflictError);
+	const pauses: number[] = [];
+	await assert.rejects(
+		commitChange(github, change, "body", async (ms) => void pauses.push(ms)),
+		ConflictError,
+	);
 	assert.equal(writes, 5);
+	assert.deepEqual(pauses, [1_000, 2_000, 3_000, 4_000]);
 });
 
 function command(subcommand: string, options: Record<string, string>) {
