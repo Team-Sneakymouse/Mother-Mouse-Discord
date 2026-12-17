@@ -57,6 +57,7 @@ export async function runOutcome(github: RunReader, run: WorkflowRun): Promise<s
 		}
 		if (report) return renderReport(report, run);
 	}
+	if (run.conclusion === "success") return `The run succeeded without applying anything to Staging. ${runLink(run)}`;
 	return `❌ **FAILED**: ${failure(jobs, run)}, before the release tool reported a result. ${runLink(run)}`;
 }
 
