@@ -11,6 +11,7 @@ import {
 } from "discord.js";
 import type PocketBase from "pocketbase";
 import type { RecordModel } from "pocketbase";
+import { commandIdFor, type StreamControlClient, type TimerAdjustment } from "./StreamControl.js";
 
 export const data = [
 	new SlashCommandBuilder().setName("timer").setDescription("Manage stream timer").setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
@@ -32,7 +33,30 @@ const TIMER_ADJUSTMENTS: Record<string, number> = {
 	stream_timer_subtract_30: -30,
 };
 
-export default function StreamManager(client: Client, db: PocketBase) {
+/** The stream channel whose timer the buttons move. */
+const TIMER_CHANNEL = "msdvil";
+
+/** The reply to a button, worked out as the PocketBase path does: the note says why the goal is not before + adjustment. */
+export function timerReply(adjustment: number, result: TimerAdjustment, now: Date): string {
+	switch (result.kind) {
+		case "no_timer":
+			return "No timer found for this channel.";
+		case "ambiguous":
+			return "This channel has several timers; the bot needs to be told which one these buttons move.";
+		case "failed":
+			return "The timer could not be adjusted. Try again.";
+		case "adjusted": {
+			const wanted = new Date(Date.parse(result.before.goalAt) + adjustment * 60 * 1000);
+			const newGoal = new Date(result.after.goalAt);
+			let note = "";
+			if (result.before.maxGoalAt !== null && wanted > new Date(result.before.maxGoalAt)) note = " (capped to maximum allowed goal)";
+			else if (wanted < now) note = " (cannot set goal before now)";
+			return `Timer adjusted by **${adjustment} minutes**. New goal: <t:${Math.floor(newGoal.getTime() / 1000)}:R>${note}`;
+		}
+	}
+}
+
+export default function StreamManager(client: Client, db: PocketBase, streamControl?: StreamControlClient) {
 	client.on("interactionCreate", (interaction) => {
 		if (interaction.isChatInputCommand() && interaction.commandName === "timer") {
 			interaction.reply({
@@ -60,6 +84,17 @@ export default function StreamManager(client: Client, db: PocketBase) {
 			return;
 		}
 		const defer = interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+		if (streamControl) {
+			// The id comes from the click, so every try of this click is one command to the server.
+			const commandId = commandIdFor("timer", interaction.id);
+			const result = await streamControl.adjustTimer(TIMER_CHANNEL, adjustment * 60, commandId);
+			if (result.kind === "failed") console.error(`StreamManager: timer command ${commandId} failed: ${result.detail}`);
+			if (result.kind === "ambiguous") console.error(`StreamManager: ${TIMER_CHANNEL} has timers ${result.timerIds.join(", ")}; set STREAM_CONTROL_TIMER_ID`);
+			await defer;
+			await interaction.editReply(timerReply(adjustment, result, new Date()));
+			return;
+		}
 
 		const timer = await db
 			.collection("overlay_timers")

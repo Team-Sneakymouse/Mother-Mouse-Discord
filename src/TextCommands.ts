@@ -3,7 +3,28 @@ import PocketBase, { RecordModel } from "pocketbase";
 
 type CommandRecord = { server: string; command: string; response: string };
 
-export default function TextCommands(client: Client, pocketbase: PocketBase) {
+/** Finds the command's response for a Discord server, or null. Throws when the store cannot be read. */
+export type TextCommandLookup = (guildId: string, command: string) => Promise<{ response: string } | null>;
+
+/** The PocketBase lookup, as it has always been. */
+export function pocketbaseTextCommands(pocketbase: PocketBase): TextCommandLookup {
+	return (guildId, command) =>
+		pocketbase
+			.collection("commands")
+			.getFirstListItem<RecordModel & CommandRecord>(`discord_server~"${guildId}"&&command="${command}"`)
+			.catch((e) => {
+				if (e.status !== 404) throw e;
+				else return null;
+			});
+}
+
+/**
+ * Answers `!command` messages from `pocketbase`, or from `lookup` when one is given (the PostgreSQL commands,
+ * see utils/TextCommandsPostgres.ts). Only one of them is asked.
+ */
+export default function TextCommands(client: Client, pocketbase: PocketBase, lookup?: TextCommandLookup) {
+	const find = lookup ?? pocketbaseTextCommands(pocketbase);
+
 	client.on("messageCreate", async (message): Promise<any> => {
 		if (!message.guild) return;
 
@@ -15,13 +36,7 @@ export default function TextCommands(client: Client, pocketbase: PocketBase) {
 			.replaceAll("'", "");
 		if (!command) return;
 
-		const record = await pocketbase
-			.collection("commands")
-			.getFirstListItem<RecordModel & CommandRecord>(`discord_server~"${message.guild.id}"&&command="${command}"`)
-			.catch((e) => {
-				if (e.status !== 404) throw e;
-				else return null;
-			});
+		const record = await find(message.guild.id, command);
 		if (!record) return;
 
 		const response = parseResponse(args, record.response, message);
