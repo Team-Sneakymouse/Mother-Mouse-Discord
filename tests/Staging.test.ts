@@ -164,30 +164,69 @@ function maven(versions: Record<string, string[]>, extra: Partial<ReturnType<Sta
 	});
 }
 
-test("set commits the version change, posts it publicly with a downgrade warning and follows the run", async () => {
+test("set drafts the change; commit commits it, posts it publicly with a downgrade warning and follows the run", async () => {
 	const { github, state } = repository();
 	const followed: string[] = [];
-	const event = command("set", { plugin: `${IN_HOUSE}:SneakyMisc`, version: "2026.12.16-old" });
 	const controller = new StagingController({
 		github,
 		maven: maven({ SneakyMisc: ["2026.12.16-old", "2026.12.17-aaa"] }),
 		follow: async (_github, sha) => void followed.push(sha),
 		editor: () => async () => {},
 	});
+	const set = command("set", { plugin: `${IN_HOUSE}:SneakyMisc`, version: "2026.12.16-old" });
+	await controller.command(set.interaction);
+	assert.equal(state.writes.length, 0);
+	assert.match(text(set.edits.at(-1)), /Downgrade[\s\S]*Your draft\*\* \(1\):\n- SneakyMisc 2026\.12\.17-aaa → 2026\.12\.16-old/);
+	const event = command("commit", {});
 	await controller.command(event.interaction);
 	assert.equal(state.writes.length, 1);
 	assert.equal(state.writes[0].message, "SneakyMisc 2026.12.17-aaa → 2026.12.16-old\n\nRequested in Discord by Dani D (@dani) via /staging.");
 	assert.equal(state.writes[0].text, LIST.replace(":SneakyMisc:2026.12.17-aaa", ":SneakyMisc:2026.12.16-old"));
 	assert.equal(event.followUps.length, 1);
 	assert.match(event.followUps[0].content, /`SneakyMisc 2026\.12\.17-aaa → 2026\.12\.16-old` committed as \[`commit1`\]/);
-	assert.match(event.followUps[0].content, /Downgrade.*refuses to start/);
+	assert.match(event.followUps[0].content, /Downgrade of SneakyMisc.*refuses to start/);
 	assert.deepEqual(followed, ["commit1abcdef"]);
+	// The draft is cleared once committed.
+	const again = command("commit", {});
+	await controller.command(again.interaction);
+	assert.match(text(again.edits.at(-1)), /Your draft is empty/);
+	assert.equal(state.writes.length, 1);
+});
+
+test("a draft collects several changes into one commit and can be discarded", async () => {
+	const { github, state } = repository();
+	const controller = new StagingController({
+		github,
+		maven: maven({ SneakyMisc: ["2026.12.17-aaa", "2026.12.18-bbb"], SneakyFoo: ["1"] }, { jar: async () => zip(["plugin.yml"]) }),
+		follow: async () => {},
+		editor: () => async () => {},
+	});
+	for (const [subcommand, options] of [
+		["set", { plugin: "SneakyMisc", version: "2026.12.18-bbb" }],
+		["set", { plugin: "SneakyFoo", version: "1" }],
+		["remove", { plugin: "sneakyvariables" }],
+	] as const)
+		await controller.command(command(subcommand, options).interaction);
+	const discard = command("discard", {});
+	await controller.command(discard.interaction);
+	assert.match(text(discard.edits.at(-1)), /Dropped your draft \(3 changes\)/);
+	await controller.command(command("set", { plugin: "SneakyMisc", version: "2026.12.18-bbb" }).interaction);
+	await controller.command(command("remove", { plugin: "sneakyvariables" }).interaction);
+	const event = command("commit", {});
+	await controller.command(event.interaction);
+	assert.equal(state.writes.length, 1);
+	assert.equal(
+		state.writes[0].message,
+		"2 plugin changes\n\nSneakyMisc 2026.12.17-aaa → 2026.12.18-bbb\nRemove sneakyvariables\n\nRequested in Discord by Dani D (@dani) via /staging.",
+	);
+	assert.equal(state.writes[0].text, LIST.replace(":SneakyMisc:2026.12.17-aaa", ":SneakyMisc:2026.12.18-bbb").replace(`${IN_HOUSE}:sneakyvariables:3\n`, ""));
+	assert.match(event.followUps[0].content, /- SneakyMisc 2026\.12\.17-aaa → 2026\.12\.18-bbb\n- Remove sneakyvariables/);
 });
 
 test("set refuses unpublished versions, says when nothing changes, and leaves adding third-party plugins to ops", async () => {
 	const cases: [Record<string, string>, RegExp][] = [
 		[{ plugin: "SneakyMisc", version: "9.9" }, /no published version `9\.9`/],
-		[{ plugin: "sneakymisc", version: "2026.12.17-aaa" }, /already at `2026\.12\.17-aaa` on the list; nothing to commit/],
+		[{ plugin: "sneakymisc", version: "2026.12.17-aaa" }, /already at `2026\.12\.17-aaa` on the list, so it isn't in your draft/],
 		[{ plugin: `${THIRD_PARTY}:worldedit`, version: "7" }, /uploading new third-party jars is an ops job/],
 	];
 	for (const [options, expected] of cases) {
@@ -198,6 +237,48 @@ test("set refuses unpublished versions, says when nothing changes, and leaves ad
 		assert.equal(state.writes.length, 0);
 		assert.equal(event.followUps.length, 0);
 	}
+});
+
+test("update drafts every plugin Staging runs at its newest version, keeping drafted choices", async () => {
+	const { github, state } = repository(LIST, [{ file: "servers/staging.txt", server: "34ce83c2", disabled: [`${THIRD_PARTY}:dynmap`] }]);
+	const versions: Record<string, string[]> = {
+		dynmap: ["3.9", "3.10"],
+		luckperms: ["5.5.60", "5.5.61"],
+		CallBells: ["1", "2"],
+		SneakyMisc: ["2026.12.17-aaa", "2026.12.18-bbb"],
+	};
+	const controller = new StagingController({
+		github,
+		maven: maven(
+			{},
+			{
+				versions: async (_group, artifact) => {
+					if (artifact === "sneakyvariables") throw new Error("Maven request failed (HTTP 500)");
+					return versions[artifact] ?? [];
+				},
+			},
+		),
+		follow: async () => {},
+		editor: () => async () => {},
+	});
+	await controller.command(command("set", { plugin: "CallBells", version: "1" }).interaction);
+	await controller.command(command("remove", { plugin: "CallBells" }).interaction);
+	const update = command("update", {});
+	await controller.command(update.interaction);
+	assert.match(
+		text(update.edits.at(-1)),
+		/Drafted 2 updates[\s\S]*Kept your drafted CallBells as drafted[\s\S]*Couldn't read the published versions of sneakyvariables/,
+	);
+	const event = command("commit", {});
+	await controller.command(event.interaction);
+	assert.equal(state.writes.length, 1);
+	assert.equal(
+		state.writes[0].text,
+		LIST.replace(":luckperms:5.5.60", ":luckperms:5.5.61")
+			.replace(":SneakyMisc:2026.12.17-aaa", ":SneakyMisc:2026.12.18-bbb")
+			.replace(`${IN_HOUSE}:CallBells:1\n`, ""),
+	);
+	assert.equal(state.writes[0].message.split("\n")[0], "3 plugin changes");
 });
 
 /** A zip of empty stored entries, laid out as the format specifies: local headers, central directory, end record. */
@@ -238,13 +319,17 @@ test("migration scripts are found in a jar's central directory", () => {
 
 test("adding an in-house plugin with migrations warns that its schema must exist first", async () => {
 	const { github, state } = repository();
-	const event = command("set", { plugin: "sneakyfoo", version: "1" });
-	await new StagingController({
+	const controller = new StagingController({
 		github,
 		maven: maven({ SneakyFoo: ["1"] }, { jar: async () => zip(["db/migrations/V001__init.sql"]) }),
 		follow: async () => {},
 		editor: () => async () => {},
-	}).command(event.interaction);
+	});
+	const set = command("set", { plugin: "sneakyfoo", version: "1" });
+	await controller.command(set.interaction);
+	assert.match(text(set.edits.at(-1)), /SneakyFoo uses SneakyDB migrations/);
+	const event = command("commit", {});
+	await controller.command(event.interaction);
 	assert.equal(state.writes[0].message.split("\n")[0], "Add SneakyFoo 1");
 	assert.match(state.writes[0].text, new RegExp(`${IN_HOUSE}:CallBells:1\n${IN_HOUSE}:SneakyFoo:1\n`));
 	assert.match(event.followUps[0].content, /SneakyFoo uses SneakyDB migrations \(1 script\): an operator must create its schema/);

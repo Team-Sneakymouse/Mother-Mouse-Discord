@@ -4,7 +4,8 @@ Staging's plugin jars are managed by
 [lom-release](https://github.com/Team-Sneakymouse/lom-release): `plugins.txt` lists every jar by
 Maven coordinate, and every push to its `main` runs the **Apply to Staging** workflow
 (`staging.yml`), which puts that set on Staging and restarts it when something changed. `/staging`
-changes `plugins.txt` from Discord and reports how the run went. It is registered in the RAWBTV
+drafts changes to `plugins.txt` from Discord, commits a draft as one commit, so Staging restarts
+once, and reports how the run went. It is registered in the RAWBTV
 server only.
 
 ## Who can use it
@@ -15,17 +16,31 @@ Settings → Integrations → Mother Mouse**. Outside RAWBTV the command refuses
 
 ## Subcommands
 
-- **`set plugin version`** sets a plugin to any published version, newer or older. It can also add
-  an in-house plugin (`io.github.team-sneakymouse`) that isn't on the list yet. Third-party plugins
-  (`com.sneakyrp.thirdparty`) that are already on the list can change to another version in the
-  `thirdparty` repository; adding a third-party plugin is refused, because uploading new third-party
-  jars is an ops job.
-- **`remove plugin`** removes an in-house plugin. Third-party plugins are refused (ops job), and so
-  is a plugin that a `servers/*.txt` overlay disables: the overlay would become invalid. The reply
-  names the overlay.
-- **`status [plugin]`** shows the latest Apply to Staging run: its state, commit, the report's
-  Result line when it has finished, and a link. With a plugin it also shows the plugin's line in
-  `plugins.txt` (or that it isn't on the list) and the newest published version if that differs.
+`set`, `update` and `remove` only change the requester's **draft**; nothing reaches lom-release
+until `commit`. Each requester has their own draft, keyed by plugin: a later change to the same
+plugin replaces the earlier one. Drafts live in the bot's memory, so a bot restart drops them.
+Every draft reply lists the draft.
+
+- **`set plugin version`** drafts a plugin at any published version, newer or older. It can also
+  add an in-house plugin (`io.github.team-sneakymouse`) that isn't on the list yet. Third-party
+  plugins (`com.sneakyrp.thirdparty`) that are already on the list can change to another version in
+  the `thirdparty` repository; adding a third-party plugin is refused, because uploading new
+  third-party jars is an ops job. Setting a plugin to the version on the list takes it out of the
+  draft.
+- **`update`** drafts every plugin Staging runs (`plugins.txt` minus the `disable` lines in
+  `servers/staging.txt`), in-house and third-party, at the newest version in its
+  `maven-metadata.xml`. Plugins already in the draft keep their drafted change. A plugin whose
+  versions can't be read keeps its version, and the reply names it.
+- **`remove plugin`** drafts removing an in-house plugin. Third-party plugins are refused (ops job),
+  and so is a plugin that a `servers/*.txt` overlay disables: the overlay would become invalid. The
+  reply names the overlay. Removing a plugin the draft adds takes the add out of the draft.
+- **`commit`** commits the draft to lom-release `main` as one commit and clears it. Changes the
+  list already has by then are left out; if nothing is left, nothing is committed.
+- **`discard`** drops the draft.
+- **`status [plugin]`** shows the draft and the latest Apply to Staging run: its state, commit, the
+  report's Result line when it has finished, and a link. With a plugin it also shows the plugin's
+  line in `plugins.txt` (or that it isn't on the list) and the newest published version if that
+  differs.
 
 Autocomplete offers the plugins on the list (both groups) and, for `set`, the in-house artifacts in
 Maven that aren't on the list, marked **add**. Versions come from the artifact's
@@ -34,21 +49,23 @@ Maven that aren't on the list, marked **add**. Versions come from the artifact's
 minute; a submitted command reads them fresh. Autocomplete answers within Discord's three seconds,
 or with an empty list.
 
-Before committing, `set` checks that the version is published, and for an in-house add that the
-POM's `sneakyrp.deployment.type` includes `paper-plugin` (Staging runs Paper). A version that is
-already on the list commits nothing.
+When drafting, `set` checks that the version is published, and for an in-house add that the
+POM's `sneakyrp.deployment.type` includes `paper-plugin` (Staging runs Paper).
 
 ## Committing
 
 The bot commits to lom-release `main` through the GitHub contents API, with the file's blob sha.
-An update changes only the coordinate on the plugin's line, an add inserts one line at its
+The draft's changes are applied to the current file in one edit: a version change touches only the
+coordinate on the plugin's line, an add inserts one line at its
 case-insensitive sorted place within its group, and a remove deletes the one line; every other line,
 comment and blank line stays as it was. If `main` moved in the meantime, the bot reads the file
-again and re-applies the change, up to five times, waiting a little longer before each retry. If the file already says what was asked by
-then, nothing is committed and the reply says so.
+again and re-applies the draft, up to five times, waiting a little longer before each retry. If
+the commit fails, the draft is kept. A third-party plugin removed from the list meanwhile is not
+added back.
 
-The commit message names the change (`SneakyMisc 2026.12.17-aaa → 2026.12.18-bbb`,
-`Add SneakyFoo 2026.12.18-ccc`, `Remove SneakyFoo`) and its body names the requester:
+The commit message names a single change (`SneakyMisc 2026.12.17-aaa → 2026.12.18-bbb`,
+`Add SneakyFoo 2026.12.18-ccc`, `Remove SneakyFoo`); for several it says `N plugin changes` and
+lists each in the body. The public message lists up to 20. The body names the requester:
 `Requested in Discord by <display name> (@<username>) via /staging.`
 
 ## Following the run
@@ -75,7 +92,8 @@ the outcome then.
 
 ## Warnings
 
-The public message carries these warnings; none of them blocks the commit.
+The draft reply and the public message after the commit carry these warnings; none of them blocks
+the commit.
 
 - **Downgrade**: the chosen version was published before the current one. A jar older than the
   database migrations it already recorded refuses to start, so the run's health check may fail;

@@ -17,6 +17,9 @@ import { commitLink, followRun, runLink, runStatus } from "./runs.js";
 const RAWBTV = "391355330241757205";
 const PLUGIN_LIST = "plugins.txt";
 const ATTEMPTS = 5;
+const STAGING_OVERLAY = "servers/staging.txt";
+/** Changes a bulk update lists in its public message; the commit lists all of them. */
+const MAX_LISTED = 20;
 const AUTOCOMPLETE_TIMEOUT = 2_500;
 const LIST_TTL = 60_000;
 const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,99}$/;
@@ -25,25 +28,28 @@ const MIGRATION_POLICY = "team-development-policy `policy/database-migrations.md
 export const data = [
 	new SlashCommandBuilder()
 		.setName("staging")
-		.setDescription("Change the plugin jars lom-release applies to Staging")
+		.setDescription("Draft changes to Staging's plugin jars, then commit them to lom-release in one go")
 		.setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
 		.addSubcommand((command) =>
 			command
 				.setName("set")
-				.setDescription("Set a plugin to a published version, or add an in-house plugin")
+				.setDescription("Draft: set a plugin to a published version, or add an in-house plugin")
 				.addStringOption((option) => option.setName("plugin").setDescription("Plugin").setRequired(true).setAutocomplete(true))
 				.addStringOption((option) => option.setName("version").setDescription("Published version").setRequired(true).setAutocomplete(true)),
 		)
+		.addSubcommand((command) => command.setName("update").setDescription("Draft: every plugin Staging runs at its newest published version"))
 		.addSubcommand((command) =>
 			command
 				.setName("remove")
-				.setDescription("Remove an in-house plugin")
+				.setDescription("Draft: remove an in-house plugin")
 				.addStringOption((option) => option.setName("plugin").setDescription("In-house plugin").setRequired(true).setAutocomplete(true)),
 		)
+		.addSubcommand((command) => command.setName("commit").setDescription("Commit your draft to lom-release; Staging restarts once"))
+		.addSubcommand((command) => command.setName("discard").setDescription("Drop your draft"))
 		.addSubcommand((command) =>
 			command
 				.setName("status")
-				.setDescription("Show the latest Staging run, and optionally a plugin's line")
+				.setDescription("Show your draft and the latest Staging run, and optionally a plugin's line")
 				.addStringOption((option) => option.setName("plugin").setDescription("Plugin").setAutocomplete(true)),
 		),
 ];
@@ -64,7 +70,59 @@ export type StagingDeps = {
 };
 /** The edit to plugins.txt for its current text, with the commit message's first line. */
 type Change = (text: string) => Subject | undefined;
-type Subject = Edit & { subject: string };
+/** `details` list each change for the commit message body; `warnings` go into the public message. */
+type Subject = Edit & { subject: string; details?: string[]; warnings?: string[] };
+/**
+ * One drafted change: a version to set (or add), or a removal when `version` is undefined. `versions` are the artifact's
+ * published versions, for the downgrade check against the list at commit time; `warnings` were found when drafting.
+ */
+export type Planned = { group: string; artifact: string; version?: string; versions?: string[]; warnings?: string[] };
+
+const DOWNGRADE = "A jar older than the database migrations it already recorded refuses to start, so the run's health check may fail.";
+
+function key(item: { group: string; artifact: string }): string {
+	return `${item.group}:${item.artifact}`;
+}
+
+/**
+ * Applies a draft to the current plugins.txt as one edit. Changes the file already has are left out; a third-party plugin
+ * removed from the list meanwhile is not added back. Undefined when nothing changes.
+ */
+export function applyDraft(text: string, draft: Planned[]): Subject | undefined {
+	let next = text;
+	const details: string[] = [];
+	const warnings: string[] = [];
+	for (const planned of draft) {
+		if (planned.version === undefined) {
+			const edit = removeEntry(next, planned.group, planned.artifact);
+			if (!edit) continue;
+			next = edit.text;
+			details.push(`Remove ${planned.artifact}`);
+			continue;
+		}
+		if (planned.group === THIRD_PARTY && !findEntry(next, planned.group, planned.artifact)) continue;
+		const edit = setVersion(next, planned.group, planned.artifact, planned.version);
+		if (!edit) continue;
+		next = edit.text;
+		details.push(edit.previous === undefined ? `Add ${planned.artifact} ${planned.version}` : `${planned.artifact} ${edit.previous} → ${planned.version}`);
+		if (isDowngrade(planned.versions ?? [], edit.previous, planned.version)) warnings.push(`⚠️ **Downgrade of ${planned.artifact}.** ${DOWNGRADE}`);
+		warnings.push(...(planned.warnings ?? []));
+	}
+	if (!details.length) return;
+	return { text: next, details, warnings, subject: details.length === 1 ? details[0] : `${details.length} plugin changes` };
+}
+
+/** The draft as list lines, capped for Discord. */
+function draftLines(draft: Planned[], list: string): string[] {
+	const entries = new Map(parsePluginList(list).map((entry) => [key(entry), entry.version]));
+	const lines = draft.slice(0, MAX_LISTED).map((planned) => {
+		const current = entries.get(key(planned));
+		if (planned.version === undefined) return `- Remove ${planned.artifact}`;
+		return current === undefined ? `- Add ${planned.artifact} ${planned.version}` : `- ${planned.artifact} ${current} → ${planned.version}`;
+	});
+	if (draft.length > MAX_LISTED) lines.push(`- …and ${draft.length - MAX_LISTED} more`);
+	return lines;
+}
 
 function editor(client: Client, channelId: string, messageId: string): MessageEditor {
 	return async (content) => {
@@ -101,7 +159,8 @@ export async function commitChange(
 		const edit = change(file.text);
 		if (!edit) return;
 		try {
-			return { commit: await github.write(PLUGIN_LIST, edit.text, file.sha, `${edit.subject}\n\n${body}`), edit };
+			const message = [edit.subject, ...((edit.details?.length ?? 0) > 1 ? ["", ...(edit.details ?? [])] : []), "", body].join("\n");
+			return { commit: await github.write(PLUGIN_LIST, edit.text, file.sha, message), edit };
 		} catch (error) {
 			if (!(error instanceof ConflictError) || attempt >= ATTEMPTS) throw error;
 		}
@@ -155,6 +214,8 @@ function rank(choices: { name: string; value: string; key: string }[], typed: st
 
 export class StagingController {
 	private list?: { at: number; text: Promise<string> };
+	/** Each requester's drafted changes by `group:artifact`, in memory only: a bot restart drops them. */
+	private drafts = new Map<string, Map<string, Planned>>();
 
 	constructor(private deps: StagingDeps) {}
 
@@ -242,11 +303,20 @@ export class StagingController {
 			if (subcommand === "status") await interaction.editReply({ content: fit(await this.status(interaction, github)), allowedMentions: { parse: [] } });
 			else if (subcommand === "set") await this.set(interaction, github);
 			else if (subcommand === "remove") await this.remove(interaction, github);
+			else if (subcommand === "update") await this.update(interaction, github);
+			else if (subcommand === "commit") await this.commit(interaction, github);
+			else if (subcommand === "discard") {
+				const count = this.drafts.get(interaction.user.id)?.size ?? 0;
+				this.drafts.delete(interaction.user.id);
+				await interaction.editReply(count ? `Dropped your draft (${count} change${count === 1 ? "" : "s"}).` : "Your draft is empty.");
+			}
 		} catch (error) {
 			const reason =
 				error instanceof ConflictError ? "plugins.txt kept changing; try again" : ((error as Error)?.message ?? "unexpected error").replace(/\.$/, "");
 			const content =
-				error instanceof Refusal ? error.message : `${subcommand === "status" ? "Staging's status could not be read" : "Nothing was committed"}: ${reason}.`;
+				error instanceof Refusal
+					? error.message
+					: `${subcommand === "status" ? "Staging's status could not be read" : subcommand === "commit" ? "Nothing was committed; your draft is kept" : "Your draft is unchanged"}: ${reason}.`;
 			if (!(error instanceof Refusal)) console.error(`Staging: /staging failed: ${(error as Error)?.message ?? "unexpected error"}`);
 			await interaction.editReply({ content, allowedMentions: { parse: [] } }).catch(() => console.error("Staging: error reply failed"));
 		}
@@ -270,7 +340,9 @@ export class StagingController {
 		const versions = await maven.versions(target.group, target.artifact, true);
 		if (!versions.includes(version)) throw new Refusal(`${target.artifact} has no published version \`${version}\`.`);
 		if (target.entry?.version === version) {
-			await interaction.editReply(`${target.artifact} is already at \`${version}\` on the list; nothing to commit.`);
+			// Setting a plugin back to the list's version takes it out of the draft.
+			this.drafts.get(interaction.user.id)?.delete(key(target));
+			await this.drafted(interaction, text, `${target.artifact} is already at \`${version}\` on the list, so it isn't in your draft.`);
 			return;
 		}
 		const warnings: string[] = [];
@@ -281,22 +353,49 @@ export class StagingController {
 				);
 			warnings.push(await this.migrationWarning(maven, target.artifact, version));
 		}
-		const { group, artifact } = target;
-		const change: Change = (current) => {
-			const edit = setVersion(current, group, artifact, version);
-			if (!edit) return;
-			if (edit.previous === undefined && group === THIRD_PARTY)
-				throw new Refusal(`${artifact} was removed from the list meanwhile; adding a third-party plugin is an ops job.`);
-			return { ...edit, subject: edit.previous === undefined ? `Add ${artifact} ${version}` : `${artifact} ${edit.previous} → ${version}` };
-		};
-		const result = await commitChange(github, change, requester(interaction));
-		if (!result) {
-			await interaction.editReply(`${artifact} is already at \`${version}\` on the list; nothing to commit.`);
+		this.draft(interaction).set(key(target), { group: target.group, artifact: target.artifact, version, versions, warnings: warnings.filter(Boolean) });
+		const notes = [...warnings];
+		if (isDowngrade(versions, target.entry?.version, version)) notes.unshift(`⚠️ **Downgrade.** ${DOWNGRADE}`);
+		await this.drafted(interaction, text, ...notes);
+	}
+
+	private draft(interaction: ChatInputCommandInteraction): Map<string, Planned> {
+		let draft = this.drafts.get(interaction.user.id);
+		if (!draft) this.drafts.set(interaction.user.id, (draft = new Map()));
+		return draft;
+	}
+
+	/** Replies privately with the requester's draft and any notes. */
+	private async drafted(interaction: ChatInputCommandInteraction, list: string, ...notes: string[]): Promise<void> {
+		const draft = [...(this.drafts.get(interaction.user.id)?.values() ?? [])];
+		const lines = [...notes.filter(Boolean)];
+		if (draft.length)
+			lines.push(
+				`**Your draft** (${draft.length}):`,
+				...draftLines(draft, list),
+				"`/staging commit` commits it in one go, so Staging restarts once; `/staging discard` drops it.",
+			);
+		else lines.push("Your draft is empty.");
+		await interaction.editReply({ content: fit(lines.join("\n")), allowedMentions: { parse: [] } });
+	}
+
+	/** Commits the requester's draft as one commit; the draft is cleared once it is on main or already there. */
+	private async commit(interaction: ChatInputCommandInteraction, github: Github): Promise<void> {
+		const draft = [...(this.drafts.get(interaction.user.id)?.values() ?? [])];
+		if (!draft.length) {
+			await interaction.editReply("Your draft is empty. Draft changes with `/staging set`, `/staging remove` or `/staging update` first.");
 			return;
 		}
-		if (isDowngrade(versions, result.edit.previous, version))
-			warnings.unshift(`⚠️ **Downgrade.** A jar older than the database migrations it already recorded refuses to start, so this run's health check may fail.`);
-		await this.announce(interaction, github, result.commit, result.edit.subject, warnings);
+		const result = await commitChange(github, (text) => applyDraft(text, draft), requester(interaction));
+		this.drafts.delete(interaction.user.id);
+		if (!result) {
+			await interaction.editReply("plugins.txt already says everything in your draft; nothing to commit. Your draft is cleared.");
+			return;
+		}
+		const details = result.edit.details ?? [];
+		const listed = details.length > 1 ? details.slice(0, MAX_LISTED).map((line) => `- ${line}`) : [];
+		if (details.length > MAX_LISTED) listed.push(`- …and ${details.length - MAX_LISTED} more (see the commit)`);
+		await this.announce(interaction, github, result.commit, result.edit.subject, [...listed, ...(result.edit.warnings ?? [])]);
 	}
 
 	private async migrationWarning(maven: Maven, artifact: string, version: string): Promise<string> {
@@ -310,29 +409,67 @@ export class StagingController {
 		}
 	}
 
+	/** Drafts every plugin Staging runs (the list minus Staging's `disable` lines) at its newest published version. */
+	private async update(interaction: ChatInputCommandInteraction, github: Github): Promise<void> {
+		const maven = this.deps.maven();
+		const [file, overlays] = await Promise.all([github.file(PLUGIN_LIST), github.overlays()]);
+		const disabled = new Set(overlays.filter((overlay) => overlay.file === STAGING_OVERLAY).flatMap((overlay) => overlay.disabled));
+		const entries = parsePluginList(file.text).filter((entry) => !disabled.has(`${entry.group}:${entry.artifact}`));
+		const draft = this.draft(interaction);
+		const newest = new Map<Entry, string[]>();
+		const unchecked: string[] = [];
+		// Bound Maven traffic: one metadata read per plugin.
+		for (let offset = 0; offset < entries.length; offset += 10) {
+			await Promise.all(
+				entries.slice(offset, offset + 10).map(async (entry) => {
+					const versions = await maven.versions(entry.group, entry.artifact, true).catch(() => [] as string[]);
+					if (versions.length) newest.set(entry, versions);
+					else unchecked.push(entry.artifact);
+				}),
+			);
+		}
+		let added = 0;
+		const kept: string[] = [];
+		for (const [entry, versions] of newest) {
+			const version = versions.at(-1);
+			if (!version || version === entry.version) continue;
+			// A change already in the draft is an explicit choice; update doesn't override it.
+			if (draft.has(key(entry))) kept.push(entry.artifact);
+			else {
+				draft.set(key(entry), { group: entry.group, artifact: entry.artifact, version, versions });
+				added++;
+			}
+		}
+		await this.drafted(
+			interaction,
+			file.text,
+			added
+				? `Drafted ${added} update${added === 1 ? "" : "s"} to the newest published version.`
+				: "Every plugin Staging runs is at its newest published version.",
+			kept.length ? `Kept your drafted ${kept.sort().join(", ")} as drafted.` : "",
+			unchecked.length ? `Couldn't read the published versions of ${unchecked.sort().join(", ")}; they stay as they are.` : "",
+		);
+	}
+
 	private async remove(interaction: ChatInputCommandInteraction, github: Github): Promise<void> {
 		const text = (await github.file(PLUGIN_LIST)).text;
 		const target = resolve(text, interaction.options.getString("plugin", true));
-		if (!target.entry) throw new Refusal(`${target.artifact} is not on the list.`);
-		if (target.group === THIRD_PARTY) throw new Refusal(`${target.artifact} is a third-party plugin; removing those is an ops job.`);
-		const key = `${target.group}:${target.artifact}`;
-		const overlay = (await github.overlays()).find((item) => item.disabled.includes(key));
-		if (overlay)
-			throw new Refusal(`\`${overlay.file}\` disables ${target.artifact}; removing it from the list would make that overlay invalid. That's an ops change.`);
-		const { group, artifact } = target;
-		const result = await commitChange(
-			github,
-			(current) => {
-				const edit = removeEntry(current, group, artifact);
-				return edit && { ...edit, subject: `Remove ${artifact}` };
-			},
-			requester(interaction),
-		);
-		if (!result) {
-			await interaction.editReply(`${artifact} is not on the list anymore; nothing to commit.`);
+		if (!target.entry) {
+			// Removing a plugin the draft adds takes the add out of the draft.
+			const drafted = [...(this.drafts.get(interaction.user.id)?.values() ?? [])].find(
+				(planned) => planned.version !== undefined && planned.artifact.toLowerCase() === target.artifact.toLowerCase(),
+			);
+			if (!drafted) throw new Refusal(`${target.artifact} is not on the list.`);
+			this.drafts.get(interaction.user.id)?.delete(key(drafted));
+			await this.drafted(interaction, text, `Took adding ${drafted.artifact} out of your draft.`);
 			return;
 		}
-		await this.announce(interaction, github, result.commit, result.edit.subject, []);
+		if (target.group === THIRD_PARTY) throw new Refusal(`${target.artifact} is a third-party plugin; removing those is an ops job.`);
+		const overlay = (await github.overlays()).find((item) => item.disabled.includes(key(target)));
+		if (overlay)
+			throw new Refusal(`\`${overlay.file}\` disables ${target.artifact}; removing it from the list would make that overlay invalid. That's an ops change.`);
+		this.draft(interaction).set(key(target), { group: target.group, artifact: target.artifact });
+		await this.drafted(interaction, text);
 	}
 
 	/** Posts the commit publicly, then edits that message with the Staging run's progress and outcome. */
@@ -361,6 +498,8 @@ export class StagingController {
 
 	private async status(interaction: ChatInputCommandInteraction, github: Github): Promise<string> {
 		const lines: string[] = [];
+		const draft = [...(this.drafts.get(interaction.user.id)?.values() ?? [])];
+		if (draft.length) lines.push(`**Your draft** (${draft.length}):`, ...draftLines(draft, (await github.file(PLUGIN_LIST)).text), "");
 		const [run] = await github.runs({ per_page: "1" });
 		if (!run) lines.push("No Apply to Staging run yet.");
 		else {
