@@ -144,6 +144,7 @@ import LinkedRole from "./LinkedRole.js";
 
 // Text Commands
 import TextCommands from "./TextCommands.js";
+import { type PostgresTextCommands, postgresTextCommandsFromEnv } from "./utils/TextCommandsPostgres.js";
 
 // RSS
 import PostAnnouncements from "./PostAnnouncuements.js";
@@ -187,6 +188,9 @@ import DonationBarPosting from "./DonationBarPosting.js";
 // Stream Manager
 import StreamManager from "./StreamManager.js";
 
+// Opt-in psql-hooks stream Control API for the donation bar and the timer buttons; PocketBase when not set.
+import { type StreamControlClient, streamControlFromEnv } from "./StreamControl.js";
+
 // Build Team Management
 import BuildTeamManagement from "./BuildTeamManagement.js";
 
@@ -200,6 +204,8 @@ import TodoList from "./Todo.js";
 import ReleaseChecklist from "./ReleaseChecklist/index.js";
 
 let stopJobBoard: (() => Promise<void>) | undefined;
+let streamControl: StreamControlClient | undefined;
+let postgresTextCommands: PostgresTextCommands | undefined;
 
 if (process.env.PRODUCTION === "TRUE") {
 	client.setMaxListeners(Infinity);
@@ -234,7 +240,9 @@ if (process.env.PRODUCTION === "TRUE") {
 	ChannelFilters(client);
 	Starboard(client);
 	LinkedRole(client, server, pocketbase);
-	TextCommands(client, pocketbase);
+	// Opt-in: the shared text commands from PostgreSQL instead of PocketBase, never both.
+	postgresTextCommands = postgresTextCommandsFromEnv(process.env);
+	TextCommands(client, pocketbase, postgresTextCommands?.lookup);
 	// PostAnnouncements(client, server, pocketbase);
 	DeleteLog(client);
 	ModChat(client);
@@ -247,8 +255,9 @@ if (process.env.PRODUCTION === "TRUE") {
 	// SEPromo(client, pocketbase);
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
 	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
-	DonationBarPosting(client, pocketbase);
-	StreamManager(client, pocketbase);
+	streamControl = streamControlFromEnv(process.env);
+	DonationBarPosting(client, pocketbase, streamControl);
+	StreamManager(client, pocketbase, streamControl);
 	BuildTeamManagement(client);
 	RatsRoleAssignment(client);
 	PluginUpdates(client);
@@ -269,6 +278,7 @@ installProcessShutdown({
 	stopWork: async () => {
 		await stopJobBoard?.();
 		await pushTracking?.stop();
+		streamControl?.close();
 	},
 	close: [
 		() => new Promise<void>((resolve, reject) => httpServer.close((error) => (error ? reject(error) : resolve()))),
@@ -277,6 +287,9 @@ installProcessShutdown({
 		},
 		async () => {
 			await pocketbase.realtime.unsubscribe();
+		},
+		async () => {
+			await postgresTextCommands?.close();
 		},
 	],
 	exit: (code) => process.exit(code),
