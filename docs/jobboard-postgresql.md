@@ -18,7 +18,7 @@ All calls use HTTPS, `X-Internal-Secret`, JSON, redirects disabled and a 10s dea
 2. Validate `{items:[{eventId:string,leaseToken:string,kind:"create"|"end",job:JobData}],hasMore:boolean}`. Only exact port 50001 is accepted; missing/zero/foreign ports fail closed. Snapshot timestamps are numeric epoch milliseconds. No DB credentials.
 3. Process at most one event per poll; then `POST /internal/lom/jobs/discord/ack` with `{eventId,leaseToken,discordMessageId?}`. Validate `{ok:true}`. Hooks stores `discordMessageId` on the job row. Any HTTP failure (including stale lease 409) leaves work for hooks expiry/retry.
 
-Polling waits 5s after completion, never overlaps. Hooks lease is 120s; Discord operation waits are bounded to 15s and further actions stop after 90s of event processing. Feature shutdown removes its readiness handler, aborts HTTP and awaits in-flight polling. `Lom2JobBoard` returns an async stop function; `bot.ts` owns SIGINT/SIGTERM, awaits this stop, closes HTTP/Discord/PocketBase connections, and exits. A 30s process deadline forces exit if cleanup hangs.
+Polling waits 5s after completion, never overlaps. Hooks lease is 120s; Discord operation waits are bounded to 15s and further actions stop after 90s of event processing. Feature shutdown removes its readiness handler, aborts HTTP and awaits in-flight polling. `Lom2JobBoard` returns an async stop function; `bot.ts` owns SIGINT/SIGTERM, awaits this stop, closes HTTP/Discord connections, and exits. A 30s process deadline forces exit if cleanup hangs.
 
 ## Delivery
 

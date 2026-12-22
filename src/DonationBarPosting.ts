@@ -1,12 +1,9 @@
+import type { SQL } from "bun";
 import { AttachmentBuilder, type Client, type Message } from "discord.js";
-import EventSource from "eventsource";
-import type PocketBase from "pocketbase";
 
 import { type DonationBarRecord, renderDonationBarWebp } from "./utils/DonationBarRenderer.js";
 
-(global as any).EventSource = EventSource;
-
-const donationBarRecordId = "0nnibthhphxr46q";
+const donationBarChannel = "msdvil";
 const donationBarChannelId = "806994887773519913";
 const donationBarAttachmentName = "donation-bar.webp";
 
@@ -29,32 +26,58 @@ function isImageOnlyMessage(message: Message, botUserId?: string): boolean {
 	return looksLikeImage;
 }
 
-export default function DonationBarPosting(client: Client, pocketbase: PocketBase) {
-	const readyPromise = client.isReady() ? Promise.resolve() : new Promise<void>((resolve) => client.once("clientReady", () => resolve()));
+/** Any login can notify, so the payload can be anything. */
+function isForDonationBar(payload: string): boolean {
+	try {
+		return JSON.parse(payload)?.channel === donationBarChannel;
+	} catch {
+		return false;
+	}
+}
+
+export default function DonationBarPosting(client: Client, sql: SQL | null) {
+	if (!sql) {
+		console.log("DonationBarPosting: disabled until PGHOST is configured");
+		return;
+	}
+
 	let syncQueue = Promise.resolve();
+	let syncQueued = false;
+	let postedUpdate: string | undefined;
 
-	client.once("clientReady", () => {
+	const queueSync = () => {
+		if (syncQueued) return;
+		syncQueued = true;
 		syncQueue = syncQueue
-			.catch((error) => console.error("DonationBarPosting queue error:", error))
-			.then(() => syncDonationBar())
+			.then(() => {
+				syncQueued = false;
+				return syncDonationBar(sql);
+			})
 			.catch((error) => console.error("DonationBarPosting sync error:", error));
+	};
 
-		pocketbase.collection("donationbars").subscribe<DonationBarRecord>(donationBarRecordId, (event) => {
-			console.log(`Donation bar update: ${event.record.id} (${event.action})`);
-			if (event.action !== "update") return;
-
-			syncQueue = syncQueue
-				.catch((error) => console.error("DonationBarPosting queue error:", error))
-				.then(() => syncDonationBar(event.record))
-				.catch((error) => console.error("DonationBarPosting sync error:", error));
-		});
+	client.once("clientReady", async () => {
+		// Bun reconnects on its own only once the first listen() has succeeded.
+		while (true) {
+			try {
+				await sql.listen("stream", (payload) => isForDonationBar(payload) && queueSync(), queueSync);
+				return;
+			} catch (error) {
+				console.error("DonationBarPosting listen error, retrying:", error);
+				await Bun.sleep(5000);
+			}
+		}
 	});
 
-	async function syncDonationBar(record?: DonationBarRecord) {
-		await readyPromise;
-
-		const donationBar = record ?? (await pocketbase.collection("donationbars").getOne<DonationBarRecord>(donationBarRecordId));
-		// if (!donationBar.enabled) return;
+	async function syncDonationBar(sql: SQL) {
+		const [donationBar] = await sql<Array<DonationBarRecord & { updated: string }>>`
+			select text, amount, goal, updated::text as updated from stream.bars where channel = ${donationBarChannel}`;
+		if (!donationBar) {
+			console.error(`DonationBarPosting: no donation bar for channel ${donationBarChannel}`);
+			return;
+		}
+		// Timers and polls send the same notification.
+		if (donationBar.updated === postedUpdate) return;
 
 		const channel = client.channels.cache.get(donationBarChannelId) ?? (await client.channels.fetch(donationBarChannelId));
 		if (!channel || channel.isDMBased() || !channel.isTextBased()) {
@@ -78,11 +101,11 @@ export default function DonationBarPosting(client: Client, pocketbase: PocketBas
 				attachments: [],
 				files: [file],
 			});
-			return;
+		} else {
+			await channel.send({
+				files: [file],
+			});
 		}
-
-		await channel.send({
-			files: [file],
-		});
+		postedUpdate = donationBar.updated;
 	}
 }

@@ -247,7 +247,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	// SEPromo(client, pocketbase);
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
 	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
-	DonationBarPosting(client, pocketbase);
+	DonationBarPosting(client, postgresFromEnv());
 	StreamManager(client, postgresFromEnv());
 	BuildTeamManagement(client);
 	RatsRoleAssignment(client);
@@ -274,9 +274,6 @@ installProcessShutdown({
 		() => new Promise<void>((resolve, reject) => httpServer.close((error) => (error ? reject(error) : resolve()))),
 		async () => {
 			await client.destroy();
-		},
-		async () => {
-			await pocketbase.realtime.unsubscribe();
 		},
 	],
 	exit: (code) => process.exit(code),
