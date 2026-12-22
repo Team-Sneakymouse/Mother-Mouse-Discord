@@ -25,14 +25,14 @@ const TIMER_ADJUSTMENTS: Record<string, number> = {
 /** Adds minutes to msdvil's timer; null when there is none. The row lock keeps the note right when a donation arrives at the same time. */
 function adjustTimer(sql: SQL, minutes: number): Promise<{ goal: Date; note: string } | null> {
 	return sql.begin(async (tx) => {
-		const [timer] = await tx<Array<{ id: string; goal: Date; max_goal: Date | null }>>`
-			select id, goal, max_goal from stream.timers where channel = 'msdvil' order by id limit 1 for update`;
+		const [timer] = await tx<Array<{ id: string; goal: Date }>>`
+			select id, goal from stream.timers where channel = 'msdvil' order by id limit 1 for update`;
 		if (!timer) return null;
-		const [{ goal }] = await tx<Array<{ goal: Date }>>`select stream.adjust_timer(${timer.id}, ${minutes}::integer) as goal`;
+		const [{ goal }] = await tx<Array<{ goal: Date }>>`select stream.adjust_timer(p_id => ${timer.id}, p_minutes => ${minutes}::integer) as goal`;
 
 		const wanted = new Date(timer.goal.getTime() + minutes * 60 * 1000);
 		let note = "";
-		if (timer.max_goal && wanted > timer.max_goal) note = " (capped to maximum allowed goal)";
+		if (goal < wanted) note = " (capped to maximum allowed goal)";
 		else if (goal > wanted) note = " (cannot set goal before now)";
 		return { goal, note };
 	});

@@ -56,12 +56,13 @@ async function until(what: string, condition: () => boolean | Promise<boolean>) 
 	}
 }
 
-/** A Discord client whose donation bar channel records the posted images. */
+/** A Discord client whose donation bar channel records the posted images. The first post fails. */
 function fakeBarClient() {
 	const sent: Buffer[] = [];
 	const edits: Buffer[] = [];
 	const messages = new Collection<string, unknown>();
 	let reads = 0;
+	let failures = 1;
 	const image = (options: { files: AttachmentBuilder[] }) => options.files[0].attachment as Buffer;
 	const channel = {
 		isDMBased: () => false,
@@ -73,6 +74,7 @@ function fakeBarClient() {
 			},
 		},
 		send: async (options: { files: AttachmentBuilder[] }) => {
+			if (failures-- > 0) throw new Error("Discord is down");
 			messages.set("1", {
 				author: { id: "bot" },
 				content: "",
@@ -98,7 +100,7 @@ test("The donation bar image follows stream.bars, also after a lost connection",
 		const { client, sent, edits, reads } = fakeBarClient();
 		DonationBarPosting(client as unknown as Client, bot);
 		client.emit("clientReady");
-		await until("first post", () => sent.length === 1);
+		await until("first post, on the second try", () => sent.length === 1);
 
 		await admin`select stream.record_donation(null, 'msdvil', 5000, 'dono')`;
 		await until("edit after a donation", () => edits.length === 1);

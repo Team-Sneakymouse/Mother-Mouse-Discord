@@ -3,7 +3,7 @@ import { AttachmentBuilder, type Client, type Message } from "discord.js";
 
 import { type DonationBarRecord, renderDonationBarWebp } from "./utils/DonationBarRenderer.js";
 
-const donationBarChannel = "msdvil";
+const streamChannel = "msdvil";
 const donationBarChannelId = "806994887773519913";
 const donationBarAttachmentName = "donation-bar.webp";
 
@@ -29,7 +29,7 @@ function isImageOnlyMessage(message: Message, botUserId?: string): boolean {
 /** Any login can notify, so the payload can be anything. */
 function isForDonationBar(payload: string): boolean {
 	try {
-		return JSON.parse(payload)?.channel === donationBarChannel;
+		return JSON.parse(payload)?.channel === streamChannel;
 	} catch {
 		return false;
 	}
@@ -42,22 +42,28 @@ export default function DonationBarPosting(client: Client, sql: SQL | null) {
 	}
 
 	let syncQueue = Promise.resolve();
-	let syncQueued = false;
+	let syncPending = false;
 	let postedUpdate: string | undefined;
+	let retry: ReturnType<typeof setTimeout> | undefined;
 
 	const queueSync = () => {
-		if (syncQueued) return;
-		syncQueued = true;
+		if (syncPending) return;
+		syncPending = true;
 		syncQueue = syncQueue
 			.then(() => {
-				syncQueued = false;
+				syncPending = false;
 				return syncDonationBar(sql);
 			})
-			.catch((error) => console.error("DonationBarPosting sync error:", error));
+			.catch((error) => {
+				console.error("DonationBarPosting sync error, retrying:", error);
+				clearTimeout(retry);
+				retry = setTimeout(queueSync, 10_000);
+			});
 	};
 
 	client.once("clientReady", async () => {
-		// Bun reconnects on its own only once the first listen() has succeeded.
+		// Bun runs the last callback when it starts listening and after every reconnect. It reconnects on its own only
+		// once the first listen() has succeeded.
 		while (true) {
 			try {
 				await sql.listen("stream", (payload) => isForDonationBar(payload) && queueSync(), queueSync);
@@ -71,11 +77,8 @@ export default function DonationBarPosting(client: Client, sql: SQL | null) {
 
 	async function syncDonationBar(sql: SQL) {
 		const [donationBar] = await sql<Array<DonationBarRecord & { updated: string }>>`
-			select text, amount, goal, updated::text as updated from stream.bars where channel = ${donationBarChannel}`;
-		if (!donationBar) {
-			console.error(`DonationBarPosting: no donation bar for channel ${donationBarChannel}`);
-			return;
-		}
+			select text, amount, goal, updated::text as updated from stream.bars where channel = ${streamChannel}`;
+		if (!donationBar) throw new Error(`no donation bar for channel ${streamChannel}`);
 		// Timers and polls send the same notification.
 		if (donationBar.updated === postedUpdate) return;
 
