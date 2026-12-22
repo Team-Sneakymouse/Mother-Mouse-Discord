@@ -234,7 +234,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	ChannelFilters(client);
 	Starboard(client);
 	LinkedRole(client, server, pocketbase);
-	TextCommands(client, pocketbase);
+	TextCommands(client, postgresFromEnv());
 	// PostAnnouncements(client, server, pocketbase);
 	DeleteLog(client);
 	ModChat(client);
@@ -247,8 +247,8 @@ if (process.env.PRODUCTION === "TRUE") {
 	// SEPromo(client, pocketbase);
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
 	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
-	DonationBarPosting(client, pocketbase);
-	StreamManager(client, pocketbase);
+	DonationBarPosting(client, postgresFromEnv());
+	StreamManager(client, postgresFromEnv());
 	BuildTeamManagement(client);
 	RatsRoleAssignment(client);
 	PluginUpdates(client);
@@ -274,9 +274,6 @@ installProcessShutdown({
 		() => new Promise<void>((resolve, reject) => httpServer.close((error) => (error ? reject(error) : resolve()))),
 		async () => {
 			await client.destroy();
-		},
-		async () => {
-			await pocketbase.realtime.unsubscribe();
 		},
 	],
 	exit: (code) => process.exit(code),

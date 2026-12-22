@@ -4,17 +4,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { Resvg } from "@resvg/resvg-js";
-import type { RecordModel } from "pocketbase";
 import satori from "satori";
 
-export type DonationBarRecord = RecordModel & {
+/** Amounts are in cents. */
+export type DonationBarRecord = {
+	text: string;
 	amount: number;
 	goal: number;
-	text: string;
-	enabled: boolean;
-	channel: string;
-	lastDonation: string;
-	types: string[];
 };
 
 type SatoriNode = {
