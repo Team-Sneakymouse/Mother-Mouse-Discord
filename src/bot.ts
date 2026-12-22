@@ -234,7 +234,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	ChannelFilters(client);
 	Starboard(client);
 	LinkedRole(client, server, pocketbase);
-	TextCommands(client, pocketbase);
+	TextCommands(client, postgresFromEnv());
 	// PostAnnouncements(client, server, pocketbase);
 	DeleteLog(client);
 	ModChat(client);
@@ -248,7 +248,7 @@ if (process.env.PRODUCTION === "TRUE") {
 	LeaderboardRewards(client, pocketbase, mailSenderFromEnv());
 	ReactionRewards(client, pocketbase, accountStoreFromEnv(), mailSenderFromEnv(), postgresFromEnv());
 	DonationBarPosting(client, pocketbase);
-	StreamManager(client, pocketbase);
+	StreamManager(client, postgresFromEnv());
 	BuildTeamManagement(client);
 	RatsRoleAssignment(client);
 	PluginUpdates(client);

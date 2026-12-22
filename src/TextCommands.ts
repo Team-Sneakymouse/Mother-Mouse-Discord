@@ -1,9 +1,12 @@
+import type { SQL } from "bun";
 import { Client, Message } from "discord.js";
-import PocketBase, { RecordModel } from "pocketbase";
 
-type CommandRecord = { server: string; command: string; response: string };
+export default function TextCommands(client: Client, sql: SQL | null) {
+	if (!sql) {
+		console.log("TextCommands: disabled until PGHOST is configured");
+		return;
+	}
 
-export default function TextCommands(client: Client, pocketbase: PocketBase) {
 	client.on("messageCreate", async (message): Promise<any> => {
 		if (!message.guild) return;
 
@@ -15,13 +18,12 @@ export default function TextCommands(client: Client, pocketbase: PocketBase) {
 			.replaceAll("'", "");
 		if (!command) return;
 
-		const record = await pocketbase
-			.collection("commands")
-			.getFirstListItem<RecordModel & CommandRecord>(`discord_server~"${message.guild.id}"&&command="${command}"`)
-			.catch((e) => {
-				if (e.status !== 404) throw e;
-				else return null;
-			});
+		const [record] = await sql<Array<{ response: string }>>`
+			select response from stream.commands where command = ${command} and ${message.guild.id} = any(discord_servers) order by id limit 1
+		`.catch((error) => {
+			console.error(`TextCommands: looking up ${command} failed:`, error);
+			return [];
+		});
 		if (!record) return;
 
 		const response = parseResponse(args, record.response, message);

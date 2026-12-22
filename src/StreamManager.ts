@@ -1,3 +1,4 @@
+import type { SQL } from "bun";
 import {
 	ActionRowBuilder,
 	ButtonBuilder,
@@ -9,21 +10,10 @@ import {
 	SlashCommandBuilder,
 	TextDisplayBuilder,
 } from "discord.js";
-import type PocketBase from "pocketbase";
-import type { RecordModel } from "pocketbase";
 
 export const data = [
 	new SlashCommandBuilder().setName("timer").setDescription("Manage stream timer").setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
 ];
-
-type TimerModel = {
-	channel: string;
-	types: string[];
-	display: "hidden" | "left" | "right";
-	behavior: "stop" | "negative" | "positive";
-	goal: string; // ISO date string
-	maxGoal: string; // ISO date string
-} & RecordModel;
 
 const TIMER_ADJUSTMENTS: Record<string, number> = {
 	stream_timer_add_10: 10,
@@ -32,7 +22,28 @@ const TIMER_ADJUSTMENTS: Record<string, number> = {
 	stream_timer_subtract_30: -30,
 };
 
-export default function StreamManager(client: Client, db: PocketBase) {
+/** Adds minutes to msdvil's timer; null when there is none. The row lock keeps the note right when a donation arrives at the same time. */
+function adjustTimer(sql: SQL, minutes: number): Promise<{ goal: Date; note: string } | null> {
+	return sql.begin(async (tx) => {
+		const [timer] = await tx<Array<{ id: string; goal: Date; max_goal: Date | null }>>`
+			select id, goal, max_goal from stream.timers where channel = 'msdvil' order by id limit 1 for update`;
+		if (!timer) return null;
+		const [{ goal }] = await tx<Array<{ goal: Date }>>`select stream.adjust_timer(${timer.id}, ${minutes}::integer) as goal`;
+
+		const wanted = new Date(timer.goal.getTime() + minutes * 60 * 1000);
+		let note = "";
+		if (timer.max_goal && wanted > timer.max_goal) note = " (capped to maximum allowed goal)";
+		else if (goal > wanted) note = " (cannot set goal before now)";
+		return { goal, note };
+	});
+}
+
+export default function StreamManager(client: Client, sql: SQL | null) {
+	if (!sql) {
+		console.log("StreamManager: disabled until PGHOST is configured");
+		return;
+	}
+
 	client.on("interactionCreate", (interaction) => {
 		if (interaction.isChatInputCommand() && interaction.commandName === "timer") {
 			interaction.reply({
@@ -59,37 +70,18 @@ export default function StreamManager(client: Client, db: PocketBase) {
 			interaction.reply({ content: "You don't have permission to use this button.", flags: MessageFlags.Ephemeral });
 			return;
 		}
-		const defer = interaction.deferReply({ flags: MessageFlags.Ephemeral });
+		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-		const timer = await db
-			.collection("overlay_timers")
-			.getFirstListItem<TimerModel>(`channel="msdvil"`)
-			.catch(() => null);
-		if (!timer) {
-			interaction.editReply("No timer found for this channel.");
-			return;
+		let reply: string;
+		try {
+			const timer = await adjustTimer(sql, adjustment);
+			reply = timer
+				? `Timer adjusted by **${adjustment} minutes**. New goal: <t:${Math.floor(timer.goal.getTime() / 1000)}:R>${timer.note}`
+				: "No timer found for this channel.";
+		} catch (error) {
+			console.error("StreamManager: adjusting the timer failed:", error);
+			reply = "The timer could not be changed. Try again later.";
 		}
-
-		const now = new Date();
-
-		// parse stored ISO strings into Date objects
-		const currentGoal = new Date(timer.goal);
-		const maxGoal = new Date(timer.maxGoal);
-
-		let newGoal = new Date(currentGoal.getTime() + adjustment * 60 * 1000);
-
-		let note = "";
-		if (newGoal > maxGoal) {
-			newGoal = maxGoal;
-			note = " (capped to maximum allowed goal)";
-		} else if (newGoal < now) {
-			newGoal = now;
-			note = " (cannot set goal before now)";
-		}
-
-		await db.collection("overlay_timers").update(timer.id, { goal: newGoal.toISOString() });
-
-		await defer;
-		await interaction.editReply(`Timer adjusted by **${adjustment} minutes**. New goal: <t:${Math.floor(newGoal.getTime() / 1000)}:R>${note}`);
+		await interaction.editReply(reply);
 	});
 }
