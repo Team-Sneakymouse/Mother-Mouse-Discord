@@ -73,7 +73,7 @@ row of that PR in each of them; older messages stay as they are.
 | Event | Effect on the row |
 |---|---|
 | `pull_request`: closed, reopened, converted to draft, ready for review, edited | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
-| `check_run` by Greptile (`greptile-apps`), started | Grey, disabled **Merge (in review)** |
+| `check_run` by Greptile (`greptile-apps`), started | Green but disabled **Merge (in review)**; grey is kept for finished PRs |
 | `check_run` by Greptile, completed | The button for the live state, usually **Merge** |
 
 Only the review blocks the button, whatever its verdict; CI checks do not. Messages
@@ -82,7 +82,7 @@ button blocked until that one ends. GitHub lists no PRs on the check runs of for
 a PR from a fork is not blocked.
 
 Running reviews are kept in memory, from the events alone: fine-grained tokens cannot
-read check runs. If the bot is down when a review ends, the button stays grey until
+read check runs. If the bot is down when a review ends, the button stays disabled until
 the next event for that PR or a manual refresh. A review counts as running for at most
 30 minutes, so a missed event cannot block a button for good.
 

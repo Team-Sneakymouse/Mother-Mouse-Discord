@@ -777,7 +777,7 @@ test("the Merge button is blocked while the code review runs, also in messages p
 	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(42), draft: false }));
 
 	await review(check(1, "queued"))?.send();
-	assert.deepEqual([row(0).button.label, row(0).button.style, row(0).button.disabled], ["Merge (in review)", 2, true]);
+	assert.deepEqual([row(0).button.label, row(0).button.style, row(0).button.disabled], ["Merge (in review)", 3, true]);
 	await pullRequestAlert(client, api)(event("opened"))?.send();
 	assert.equal(row(1).button.disabled, true);
 

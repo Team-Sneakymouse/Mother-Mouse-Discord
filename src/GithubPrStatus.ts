@@ -143,7 +143,8 @@ function pullButton(pull: PullRef & { draft: boolean }): ButtonBuilder {
 		return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open draft").setURL(`https://github.com/${pull.repository}/pull/${pull.number}`);
 	}
 	const button = new ButtonBuilder().setCustomId(mergeId(pull));
-	if (isInReview(pull)) return button.setStyle(ButtonStyle.Secondary).setLabel("Merge (in review)").setDisabled(true);
+	// Still green: grey means the PR is done.
+	if (isInReview(pull)) return button.setStyle(ButtonStyle.Success).setLabel("Merge (in review)").setDisabled(true);
 	return button.setStyle(ButtonStyle.Success).setLabel("Merge");
 }
 
