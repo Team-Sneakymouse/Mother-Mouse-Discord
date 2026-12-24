@@ -101,14 +101,14 @@ redelivery is accepted.
 
 Organization webhook → `https://mm-discord.rawb.tv/github`, content type
 `application/json`, secret `GITHUB_WEBHOOK_SECRET`, events **Pushes**,
-**Workflow runs**, **Pull requests** and **Issues**. Pull request and issue events are
-not part of push tracking; they post new PR and issue alerts
-([github-pr-status.md](github-pr-status.md#new-pr-alerts)).
+**Workflow runs**, **Pull requests**, **Issues** and **Check runs**. The last three are
+not part of push tracking; they post new PR and issue alerts and keep PR messages
+current ([github-pr-status.md](github-pr-status.md#automatic-updates)).
 
 - `X-Hub-Signature-256` is verified over the raw body before parsing. That's why
   the route is registered before the bot's global `express.json()`.
-- `ping` → 200; other events and pull request or issue actions other than `opened` → 204; bad signature → 401; malformed payload → 400;
-  duplicate delivery → 200; accepted → 202; missing secret or database → 503.
+- `ping` → 200; other events, and pull request, issue or check run events that change
+  nothing in Discord → 204; bad signature → 401; malformed payload → 400; duplicate delivery → 200; accepted → 202; missing secret or database → 503.
 - Only pushes to `refs/heads/<default branch>` are tracked; branch deletions and
   tags are ignored. Only workflow runs with `event: push` on the default branch are
   tracked.

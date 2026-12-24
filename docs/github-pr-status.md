@@ -21,15 +21,16 @@ missed runs while offline. No LLM or external/Hermes cron is involved.
 - The bot enumerates every repository GitHub exposes to that token, including
   private repositories, then all open PRs, including drafts. Token/account access
   determines coverage: repositories hidden from the token cannot be detected.
-- Discord destination: **808030927937994772**. The bot needs View Channel and Send
-  Messages there. **Private repository names, PR titles, authors and links will be
-  visible to everyone who can read that channel**; ensure this audience is intended.
+- Discord destination: **808030927937994772**. The bot needs View Channel, Send
+  Messages and Read Message History there. **Private repository names, PR titles,
+  authors and links will be visible to everyone who can read that channel**; ensure
+  this audience is intended.
 
 ## Behavior and failures
 
 Results are sorted by repository name and PR number and grouped by repository.
 Each PR is a Components V2 section with its link on the left and a **Merge** button
-on the right (disabled for drafts). Mentions are disabled. Long text is safely
+on the right (**Open draft** for drafts). Mentions are disabled. Long text is safely
 shortened; complete PR links are retained. Messages respect the Components V2 limits
 (40 components, 4,000 characters of text), so about 12 PRs fit per message, and
 repository headings repeat across messages.
@@ -60,18 +61,48 @@ starts with that prefix, otherwise it refuses and says so.
 Members with the **Tech Team** role (`816744626751799366`) or the Administrator
 permission may merge. Clicking merges the PR with GitHub's default merge method and
 edits the digest message in place: only that button is replaced by a grey, disabled
-**Merged by <user>**. Other PRs in the digest are not refreshed, so a button can be
-stale. Failures (not mergeable, conflicts, missing token permission, already
-merged) are reported privately to the clicker and leave the message unchanged.
+**Merged by <user>**. Failures (not mergeable, conflicts, missing token permission,
+already merged) are reported privately to the clicker and leave the message unchanged.
+
+## Automatic updates
+
+GitHub events keep the PR rows in digests and new PR alerts current. An event looks
+through the channel's latest 100 messages (no message IDs are stored) and updates the
+row of that PR in each of them; older messages stay as they are.
+
+| Event | Effect on the row |
+|---|---|
+| `pull_request`: closed, reopened, converted to draft, ready for review, edited | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
+| `check_run` by Greptile (`greptile-apps`), started | Grey, disabled **Merge (in review)** |
+| `check_run` by Greptile, completed | The button for the live state, usually **Merge** |
+
+Only the review blocks the button, whatever its verdict; CI checks do not. Messages
+posted during a review start out blocked. A push that starts another review keeps the
+button blocked until that one ends. GitHub lists no PRs on the check runs of forks, so
+a PR from a fork is not blocked.
+
+Running reviews are kept in memory, from the events alone: fine-grained tokens cannot
+read check runs. If the bot is down when a review ends, the button stays grey until
+the next event for that PR or a manual refresh. A review counts as running for at most
+30 minutes, so a missed event cannot block a button for good.
+
+Posting and editing PR messages runs one task at a time, so simultaneous events,
+clicks and refreshes never overwrite each other. A Merge click is remembered in
+memory, so the PR's other messages also name the Discord user instead of the bot's
+GitHub account. If GitHub or Discord fails, the delivery returns 503 and can be
+redelivered by hand.
+
+The organization webhook must have the **Pull requests** and **Check runs** events
+enabled.
 
 ## New PR alerts
 
 When a PR is opened in any Team-Sneakymouse repository, the bot posts a single-PR
 message in the same channel: **New pull request in <repo>** followed by the same row
 as in the digest (link, title, author, Merge or Open draft button). Only the
-`opened` action is announced; reopened PRs, drafts marked ready and other actions are
-not. PRs opened by Dependabot (`dependabot[bot]`) are not announced; they still
-appear in the daily digest, which has no exclusions. Other bots are announced.
+`opened` action is announced; other actions at most update existing messages. PRs
+opened by Dependabot (`dependabot[bot]`) are not announced; they still appear in the
+daily digest, which has no exclusions. Other bots are announced.
 
 The alert arrives through the organization webhook that also drives push tracking
 (`POST /github`, see [push-tracking.md](push-tracking.md#github-webhook)), which
@@ -101,17 +132,17 @@ alerts; the organization webhook must also have the
 
 ## Refreshing a digest message
 
-Works on digest messages and on new PR alerts.
-
+Works on digest messages and on new PR alerts. Rows normally update by themselves
+([Automatic updates](#automatic-updates)); this catches up after missed events.
 
 Right-click a digest message → **Apps → Refresh PR status** (registered in the
 RawbTV guild; run `registerCommands.ts` after deploying). Anyone may use it. Only
 the clicked message is refreshed; other parts of the same digest are left alone.
 
 Each PR row is identified by the PR link in its text, then its button is rebuilt
-from GitHub's live state: **Merge** (open), **Open draft** (draft; the `[DRAFT]`
-prefix follows the live state), grey disabled **Merged by <user>**, or red disabled
-**Closed by <user>**. A row that already says *Merged by* is kept as is (merging is
+from GitHub's live state: **Merge** (open), **Open draft** (draft; the title and
+`[DRAFT]` prefix follow the live state too), grey disabled **Merged by <user>**, or
+red disabled **Closed by <user>**. A row that already says *Merged by* is kept as is (merging is
 final), so the Discord user recorded by the Merge button stays; otherwise the GitHub
 login is used (`merged_by` of the PR, `closed_by` of its issue, which costs one
 extra request per closed PR). Reopened PRs get their Merge button back.

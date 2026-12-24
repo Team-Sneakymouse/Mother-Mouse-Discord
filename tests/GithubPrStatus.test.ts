@@ -18,6 +18,7 @@ import GithubPrStatus, {
 	issueExcerpt,
 	markMerged,
 	pullRequestAlert,
+	reviewAlert,
 } from "../src/GithubPrStatus.ts";
 
 test("real HTTP authentication, rate-limit, server and timeout failures are logged without posting or leaking credentials", async () => {
@@ -342,7 +343,7 @@ function clickHarness(options: { admin?: boolean; roles?: unknown; customId?: st
 		memberPermissions: { has: () => options.admin ?? true },
 		member: { roles: options.roles ?? [] },
 		user: { username: "dani" },
-		message: { components: wire.map((component) => ({ toJSON: () => component })) },
+		message: { fetch: async () => ({ components: wire.map((component) => ({ toJSON: () => component })) }) },
 		reply: async (payload: unknown) => calls.push(`reply:${JSON.stringify(payload)}`),
 		deferUpdate: async () => calls.push("deferUpdate"),
 		followUp: async (payload: { content: string }) => calls.push(`followUp:${payload.content}`),
@@ -510,7 +511,13 @@ function refreshHarness(live: Record<number, { state?: string; merged?: boolean;
 			if (!pull) throw new Error("unexpected request");
 			if (path.includes("/issues/")) return { data: { closed_by: pull.closed_by ? { login: pull.closed_by } : null } };
 			return {
-				data: { state: pull.state ?? "open", merged: !!pull.merged, draft: !!pull.draft, merged_by: pull.merged_by ? { login: pull.merged_by } : null },
+				data: {
+					...pr(number),
+					state: pull.state ?? "open",
+					merged: !!pull.merged,
+					draft: !!pull.draft,
+					merged_by: pull.merged_by ? { login: pull.merged_by } : null,
+				},
 			};
 		},
 	};
@@ -623,8 +630,8 @@ test("pull request alerts announce only newly opened PRs, in the PR channel, wit
 	const client = {
 		channels: { fetch: async (id: string) => ({ isSendable: () => true, send: async (message: unknown) => sent.push({ channel: id, message }) }) },
 	};
-	const alert = pullRequestAlert(client as never);
-	for (const action of ["closed", "reopened", "synchronize", "ready_for_review", "edited"]) assert.equal(alert(pullRequestEvent(action)), undefined);
+	const alert = pullRequestAlert(client as never, { get: async () => assert.fail("announcing needs no lookup") });
+	for (const action of ["synchronize", "labeled", "assigned"]) assert.equal(alert(pullRequestEvent(action)), undefined);
 	const dependabot = pullRequestEvent("opened");
 	dependabot.pull_request.user = { login: "dependabot[bot]" };
 	assert.equal(alert(dependabot), undefined, "Dependabot PRs are left to the daily digest");
@@ -655,6 +662,184 @@ test("the refresh command works on pull request alerts", async () => {
 	await handleRefreshCommand(interaction as never, api);
 	assert.equal(calls[2], "editReply:Refreshed 1 PRs: 1 closed.");
 	assert.equal(inspect(JSON.parse(calls[1].slice("edit:".length))).buttons[0].label, "Closed by gh");
+});
+
+/** A PR channel holding real wire-format messages, and a GitHub API serving one mutable PR. */
+function liveChannel(number: number) {
+	type Wire = { id?: number; [key: string]: unknown };
+	const messages: { id: string; author: { id: string }; components: { toJSON(): unknown }[]; edits: number; edit(payload: unknown): Promise<void> }[] = [];
+	// Discord assigns every component an id and returns it with the message.
+	const receive = (payload: unknown) => {
+		let next = 1;
+		const assign = (node: unknown): unknown => {
+			if (Array.isArray(node)) return node.map(assign);
+			if (!node || typeof node !== "object") return node;
+			const record = Object.fromEntries(Object.entries(node).map(([key, value]) => [key, assign(value)])) as Wire;
+			return "type" in record ? { ...record, id: record.id ?? next++ } : record;
+		};
+		const components = assign(JSON.parse(JSON.stringify((payload as { components: unknown }).components))) as unknown[];
+		return components.map((component) => ({ toJSON: () => component }));
+	};
+	const post = (payload: unknown, author = "bot") => {
+		const message = {
+			id: String(messages.length + 1),
+			author: { id: author },
+			components: receive(payload),
+			edits: 0,
+			edit: async (update: unknown) => {
+				message.edits++;
+				message.components = receive(update);
+			},
+		};
+		messages.push(message);
+		return message;
+	};
+	const client = {
+		user: { id: "bot" },
+		channels: {
+			fetch: async (id: string) => {
+				assert.equal(id, "808030927937994772");
+				return {
+					isSendable: () => true,
+					send: async (payload: unknown) => post(payload),
+					messages: { fetch: async () => new Map([...messages].reverse().map((message) => [message.id, message])) },
+				};
+			},
+		},
+	};
+	const live: Record<string, unknown> = { ...pr(number), draft: false, state: "open", merged: false, merged_by: null };
+	const api = {
+		get: async (path: string) => {
+			if (path === `/repos/Team-Sneakymouse/a/issues/${number}`) return { data: { closed_by: { login: "gh-closer" } } };
+			assert.equal(path, `/repos/Team-Sneakymouse/a/pulls/${number}`);
+			return { data: live };
+		},
+	};
+	const event = (action: string) => ({ action, pull_request: live, repository: repo("a") });
+	const check = (id: number, status: string, slug = "greptile-apps") => ({
+		action: status === "completed" ? "completed" : "created",
+		check_run: { id, status, app: { slug }, pull_requests: [{ number }] },
+		repository: repo("a"),
+	});
+	const row = (index: number) => {
+		const { texts, buttons } = inspect({ components: messages[index].components.map((component) => component.toJSON()) });
+		const position = texts.filter((text) => text.includes("/pull/")).findIndex((text) => text.includes(`/pull/${number})`));
+		return { text: texts.filter((text) => text.includes("/pull/"))[position], button: buttons[position] };
+	};
+	return { client: client as never, api, live, messages, post, event, check, row };
+}
+
+test("pull request events update every message showing that PR and leave other rows and messages alone", async () => {
+	const { client, api, live, messages, post, event, row } = liveChannel(41);
+	const pull = { repository: "Team-Sneakymouse/a", ...pr(41), draft: false };
+	const other = { repository: "Team-Sneakymouse/a", ...pr(40), draft: false };
+	post(formatPullRequestAlert(pull)); // 0
+	post(formatDigest([other, pull])[0]); // 1
+	post(formatPullRequestAlert(other)); // 2
+	post(formatPullRequestAlert(pull), "someone else"); // 3
+	const alert = pullRequestAlert(client, api);
+
+	await alert(event("edited"))?.send();
+	assert.deepEqual(
+		messages.map((message) => message.edits),
+		[0, 0, 0, 0],
+		"Nothing visible changed",
+	);
+
+	live.title = "Better title";
+	live.draft = true;
+	await alert(event("converted_to_draft"))?.send();
+	for (const index of [0, 1]) {
+		assert.ok(row(index).text.startsWith("[DRAFT] [#41]") && row(index).text.includes("Better title"));
+		assert.equal(row(index).button.label, "Open draft");
+	}
+
+	Object.assign(live, { draft: false, state: "closed" });
+	await alert(event("closed"))?.send();
+	for (const index of [0, 1]) assert.equal(row(index).button.label, "Closed by gh-closer");
+	Object.assign(live, { merged: true, merged_by: { login: "gh-merger" } });
+	await alert(event("closed"))?.send();
+	for (const index of [0, 1]) assert.equal(row(index).button.label, "Merged by gh-merger");
+
+	const digest = inspect({ components: messages[1].components.map((component) => component.toJSON()) });
+	assert.equal(digest.buttons[0].label, "Merge", "The other PR in the digest is untouched");
+	assert.deepEqual(
+		messages.map((message) => message.edits),
+		[3, 3, 0, 0],
+	);
+});
+
+test("the Merge button is blocked while the code review runs, also in messages posted meanwhile", async () => {
+	const { client, api, live, post, event, check, row } = liveChannel(42);
+	const review = reviewAlert(client, api);
+	assert.equal(review(check(1, "in_progress", "github-actions")), undefined, "CI does not block merging");
+	assert.throws(() => review({ action: "created" }));
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(42), draft: false }));
+
+	await review(check(1, "queued"))?.send();
+	assert.deepEqual([row(0).button.label, row(0).button.style, row(0).button.disabled], ["Merge (in review)", 2, true]);
+	await pullRequestAlert(client, api)(event("opened"))?.send();
+	assert.equal(row(1).button.disabled, true);
+
+	// A push restarts the review; the first one ending changes nothing.
+	await review(check(2, "in_progress"))?.send();
+	await review(check(1, "completed"))?.send();
+	assert.equal(row(0).button.disabled, true);
+
+	await review(check(2, "completed"))?.send();
+	for (const index of [0, 1]) {
+		const { button } = row(index);
+		assert.deepEqual([button.label, button.style, !!button.disabled, button.custom_id], ["Merge", 3, false, "ghpr-merge:a:42"]);
+	}
+
+	// A review that ends after the PR was merged must not bring the button back.
+	Object.assign(live, { state: "closed", merged: true, merged_by: { login: "gh" } });
+	await review(check(3, "completed"))?.send();
+	assert.equal(row(0).button.label, "Merged by gh");
+});
+
+test("a review whose end was never reported stops blocking the button", async () => {
+	const { client, api, check, row, post, event } = liveChannel(43);
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(43), draft: false }));
+	await reviewAlert(client, api)(check(1, "in_progress"))?.send();
+	assert.equal(row(0).button.disabled, true);
+	const now = Date.now;
+	Date.now = () => now() + 31 * 60 * 1000;
+	try {
+		await pullRequestAlert(client, api)(event("edited"))?.send();
+	} finally {
+		Date.now = now;
+	}
+	assert.equal(row(0).button.label, "Merge");
+});
+
+test("a merge clicked in Discord names that member in the PR's other messages too", async () => {
+	const { client, api, live, event, post, row } = liveChannel(44);
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(44), draft: false }));
+	const { interaction, api: mergeApi } = clickHarness({
+		customId: "ghpr-merge:a:44",
+		put: async () => {
+			Object.assign(live, { state: "closed", merged: true, merged_by: { login: "MotherMouse" } });
+			// GitHub's event can overtake its response to the merge request.
+			await pullRequestAlert(client, api)(event("closed"))?.send();
+			return { data: { merged: true } };
+		},
+	});
+	await handleMergeButton(interaction as never, mergeApi);
+	assert.equal(row(0).button.label, "Merged by dani");
+});
+
+test("a message that cannot be edited is reported without holding up the others", async () => {
+	const { client, api, live, messages, event, post, row } = liveChannel(45);
+	const pull = { repository: "Team-Sneakymouse/a", ...pr(45), draft: false };
+	post(formatPullRequestAlert(pull));
+	post(formatPullRequestAlert(pull));
+	messages[1].edit = async () => {
+		throw new Error("Discord denied");
+	};
+	live.state = "closed";
+	await assert.rejects(async () => pullRequestAlert(client, api)(event("closed"))?.send(), /could not edit 1 of 2 messages/);
+	assert.equal(row(0).button.label, "Closed by gh-closer");
 });
 
 const issueEvent = (action: string, overrides: Record<string, unknown> = {}) => ({

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import axios from "axios";
 import { CronJob } from "cron";
 import {
@@ -63,17 +64,30 @@ export default function GithubPrStatus(client: Client, token = process.env.GITHU
 		send: (message) => sendToPrChannel(client, message),
 		logError: (message) => console.error(message),
 	});
-	const job = CronJob.from({ cronTime: "0 0 12 * * *", onTick: run, start: false, timeZone: "Etc/UTC", waitForCompletion: true });
+	const job = CronJob.from({ cronTime: "0 0 12 * * *", onTick: () => oneAtATime(run), start: false, timeZone: "Etc/UTC", waitForCompletion: true });
 	client.once("clientReady", () => job.start());
 	return job;
 }
 
 const PR_CHANNEL = "808030927937994772";
 
-async function sendToPrChannel(client: Client, message: MessageCreateOptions) {
+async function prChannel(client: Client) {
 	const channel = await client.channels.fetch(PR_CHANNEL);
 	if (!channel?.isSendable()) throw new Error("PR channel is not sendable");
-	return channel.send(message);
+	return channel;
+}
+
+async function sendToPrChannel(client: Client, message: MessageCreateOptions) {
+	return (await prChannel(client)).send(message);
+}
+
+let lastTask: Promise<unknown> = Promise.resolve();
+
+/** Posting and editing PR rows is read-modify-write on whole messages, so it never overlaps. */
+function oneAtATime<T>(task: () => Promise<T>): Promise<T> {
+	const result = lastTask.then(task);
+	lastTask = result.catch(() => {});
+	return result;
 }
 
 function safeText(value: string, limit: number, escapes?: Parameters<typeof escapeMarkdown>[1]): string {
@@ -111,11 +125,26 @@ function mergeId(pull: PullRef): string {
 	return MERGE_PREFIX + (name.length > budget ? `${name.slice(0, budget - 1)}~` : name) + suffix;
 }
 
+const pullKey = (pull: PullRef) => `${pull.repository.toLowerCase()}#${pull.number}`;
+
+const REVIEW_APP = "greptile-apps";
+// Reviews take minutes. The limit keeps a missed "completed" event from blocking the button for good.
+const REVIEW_LIMIT = 30 * 60 * 1000;
+// Fed by check_run events: fine-grained tokens cannot read check runs through the API.
+const runningReviews = new Map<string, { id: number; since: number }>();
+
+function isInReview(pull: PullRef): boolean {
+	const review = runningReviews.get(pullKey(pull));
+	return !!review && Date.now() - review.since < REVIEW_LIMIT;
+}
+
 function pullButton(pull: PullRef & { draft: boolean }): ButtonBuilder {
 	if (pull.draft) {
 		return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open draft").setURL(`https://github.com/${pull.repository}/pull/${pull.number}`);
 	}
-	return new ButtonBuilder().setCustomId(mergeId(pull)).setStyle(ButtonStyle.Success).setLabel("Merge");
+	const button = new ButtonBuilder().setCustomId(mergeId(pull));
+	if (isInReview(pull)) return button.setStyle(ButtonStyle.Secondary).setLabel("Merge (in review)").setDisabled(true);
+	return button.setStyle(ButtonStyle.Success).setLabel("Merge");
 }
 
 const DRAFT_PREFIX = "[DRAFT] ";
@@ -223,17 +252,56 @@ export type OpenPullRequest = z.infer<typeof pullRequestSchema> & { repository: 
 
 const pullRequestEventSchema = z.object({ action: z.string(), pull_request: pullRequestSchema, repository: repositorySchema });
 
+/** Actions that change what a PR row shows. */
+const ROW_ACTIONS = new Set(["closed", "reopened", "converted_to_draft", "ready_for_review", "edited"]);
+
 /**
- * Handler for GitHub `pull_request` webhook events: returns how to announce a newly opened PR, or
- * undefined for every other action and for Dependabot. Throws a ZodError for malformed payloads.
+ * Handler for GitHub `pull_request` webhook events: returns how to announce a newly opened PR (except
+ * Dependabot's) or update the rows of a changed one, or undefined for actions that do neither. Throws a
+ * ZodError for malformed payloads.
  */
-export function pullRequestAlert(client: Client) {
+export function pullRequestAlert(client: Client, api: { get: GithubGet }) {
 	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
 		const event = pullRequestEventSchema.parse(payload);
+		const pull = { repository: event.repository.full_name, ...event.pull_request };
+		if (ROW_ACTIONS.has(event.action)) return { send: () => updatePullRows(client, api, pull) };
 		// Dependabot PRs still appear in the daily digest; they are just not announced one by one.
-		if (event.action !== "opened" || event.pull_request.user?.login === "dependabot[bot]") return;
-		const message = formatPullRequestAlert({ repository: event.repository.full_name, ...event.pull_request });
-		return { send: () => sendToPrChannel(client, message) };
+		if (event.action !== "opened" || pull.user?.login === "dependabot[bot]") return;
+		// Formatted when posted, so a review that started meanwhile already blocks the button.
+		return { send: () => oneAtATime(() => sendToPrChannel(client, formatPullRequestAlert(pull))) };
+	};
+}
+
+const checkRunEventSchema = z.object({
+	check_run: z.object({
+		id: z.number().int(),
+		status: z.string(),
+		app: z.object({ slug: z.string().nullish() }).nullable(),
+		pull_requests: z.array(z.object({ number: z.number().int().positive() })),
+	}),
+	repository: repositorySchema,
+});
+
+/**
+ * Handler for GitHub `check_run` webhook events: blocks the Merge buttons of a PR while its code review
+ * runs. Returns undefined for every other check. Throws a ZodError for malformed payloads.
+ */
+export function reviewAlert(client: Client, api: { get: GithubGet }) {
+	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
+		const { check_run: check, repository } = checkRunEventSchema.parse(payload);
+		if (check.app?.slug !== REVIEW_APP || !check.pull_requests.length) return;
+		const pulls = check.pull_requests.map(({ number }) => ({ repository: repository.full_name, number }));
+		return {
+			send: async () => {
+				for (const pull of pulls) {
+					const key = pullKey(pull);
+					if (check.status !== "completed") runningReviews.set(key, { id: check.id, since: Date.now() });
+					// A push during a review starts another one; the old one ending must not unblock the button.
+					else if (runningReviews.get(key)?.id === check.id) runningReviews.delete(key);
+				}
+				for (const pull of pulls) await updatePullRows(client, api, pull);
+			},
+		};
 	};
 }
 
@@ -421,9 +489,15 @@ export async function handleMergeButton(interaction: ButtonInteraction, api: Mer
 	}
 	await interaction.deferUpdate();
 	const label = `${ORGANIZATION}/${target.name}${target.truncated ? "…" : ""}#${target.number}`;
+	let key: string | undefined;
 	try {
-		await mergePullRequest(api, await resolveRepository(api, target), target.number);
+		const repository = await resolveRepository(api, target);
+		// Recorded first: GitHub's "closed" event can arrive before the merge request returns.
+		key = pullKey({ repository, number: target.number });
+		clickedMerges.set(key, interaction.user.username);
+		await mergePullRequest(api, repository, target.number);
 	} catch (error) {
+		if (key) clickedMerges.delete(key);
 		console.error(`GithubPrStatus: merge of ${label} failed.`);
 		await interaction.followUp({
 			content: `Could not merge ${safeText(label, 200)}: ${mergeFailureReason(error)}`,
@@ -432,14 +506,19 @@ export async function handleMergeButton(interaction: ButtonInteraction, api: Mer
 		});
 		return;
 	}
-	const components = interaction.message.components.map((component) => component.toJSON());
-	await interaction.editReply({ components: markMerged(components, interaction.customId, interaction.user.username) as APIMessageTopLevelComponent[] });
+	await oneAtATime(async () => {
+		// Re-read the message: other rows may have changed since the click.
+		const components = (await interaction.message.fetch()).components.map((component) => component.toJSON());
+		await interaction.editReply({ components: markMerged(components, interaction.customId, interaction.user.username) as APIMessageTopLevelComponent[] });
+	});
 }
 
-const livePullSchema = z.object({
+// Who clicked Merge, by PR. GitHub only knows the bot's own account as the merger.
+const clickedMerges = new Map<string, string>();
+
+const livePullSchema = pullRequestSchema.extend({
 	state: z.enum(["open", "closed"]),
 	merged: z.boolean(),
-	draft: z.boolean(),
 	merged_by: z.object({ login: z.string() }).nullable(),
 });
 const closedIssueSchema = z.object({ closed_by: z.object({ login: z.string() }).nullable() });
@@ -448,7 +527,7 @@ const PULL_LINK = /\(https:\/\/github\.com\/(Team-Sneakymouse\/[A-Za-z0-9_.-]+)\
 
 type PullState = "open" | "draft" | "merged" | "closed";
 type Section = { type: number; components: { content: string }[]; accessory: Record<string, unknown> };
-type RowUpdate = { state: PullState; button: APIButtonComponent };
+type RowUpdate = { state: PullState; text: string; button: APIButtonComponent };
 
 /** The PR a top-level digest section links to, if it is a PR row. */
 function rowPull(component: unknown): PullRef | undefined {
@@ -458,22 +537,23 @@ function rowPull(component: unknown): PullRef | undefined {
 	return match ? { repository: match[1], number: Number(match[2]) } : undefined;
 }
 
-const pullKey = (pull: PullRef) => `${pull.repository.toLowerCase()}#${pull.number}`;
 // Merging is final, so a row that already names who merged it is kept as is.
 const isMergedButton = (button: Record<string, unknown>) => button.disabled === true && typeof button.label === "string" && button.label.startsWith("Merged");
 
-async function liveButton(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdate> {
+async function liveRow(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdate> {
 	const live = livePullSchema.parse((await api.get(`/repos/${pull.repository}/pulls/${pull.number}`, { params: {} })).data);
+	const text = pullText({ ...live, repository: pull.repository });
 	const done = new ButtonBuilder().setCustomId(mergeId(pull)).setDisabled(true);
 	if (live.merged) {
-		return { state: "merged", button: done.setStyle(ButtonStyle.Secondary).setLabel(doneLabel("Merged", live.merged_by?.login)).toJSON() };
+		const mergedBy = clickedMerges.get(pullKey(pull)) ?? live.merged_by?.login;
+		return { state: "merged", text, button: done.setStyle(ButtonStyle.Secondary).setLabel(doneLabel("Merged", mergedBy)).toJSON() };
 	}
 	if (live.state === "closed") {
 		// GitHub only reports who closed a PR on its issue.
 		const issue = closedIssueSchema.parse((await api.get(`/repos/${pull.repository}/issues/${pull.number}`, { params: {} })).data);
-		return { state: "closed", button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
+		return { state: "closed", text, button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
 	}
-	return { state: live.draft ? "draft" : "open", button: pullButton({ ...pull, draft: live.draft }).toJSON() };
+	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft }).toJSON() };
 }
 
 /** Look up the live state of every PR in one digest message that is not already marked merged. */
@@ -481,12 +561,12 @@ export async function fetchRowUpdates(api: { get: GithubGet }, components: reado
 	const updates = new Map<string, RowUpdate>();
 	for (const component of components) {
 		const pull = rowPull(component);
-		if (pull && !isMergedButton((component as Section).accessory)) updates.set(pullKey(pull), await liveButton(api, pull));
+		if (pull && !isMergedButton((component as Section).accessory)) updates.set(pullKey(pull), await liveRow(api, pull));
 	}
 	return updates;
 }
 
-/** Swap in the looked-up buttons and draft labels. Rows that became merged meanwhile are left alone. */
+/** Swap in the looked-up texts and buttons. Rows that became merged meanwhile are left alone. */
 export function applyRowUpdates(components: readonly unknown[], updates: ReadonlyMap<string, RowUpdate>): unknown[] {
 	return components.map((component) => {
 		const pull = rowPull(component);
@@ -494,11 +574,12 @@ export function applyRowUpdates(components: readonly unknown[], updates: Readonl
 		const section = component as Section;
 		if (!update || isMergedButton(section.accessory)) return component;
 		const [text, ...rest] = section.components;
-		const content = text.content.startsWith(DRAFT_PREFIX) ? text.content.slice(DRAFT_PREFIX.length) : text.content;
+		const { id } = section.accessory;
 		return {
 			...section,
-			components: [{ ...text, content: (update.state === "draft" ? DRAFT_PREFIX : "") + content }, ...rest],
-			accessory: update.button,
+			components: [{ ...text, content: update.text }, ...rest],
+			// Keep Discord's component id, so an unchanged row compares equal.
+			accessory: id === undefined ? update.button : { ...update.button, id },
 		};
 	});
 }
@@ -506,6 +587,36 @@ export function applyRowUpdates(components: readonly unknown[], updates: Readonl
 function isDigest(components: readonly unknown[]): boolean {
 	const first = components[0] as { type?: number; content?: unknown } | undefined;
 	return first?.type === 10 && typeof first.content === "string" && (first.content.startsWith(DIGEST_HEADER) || first.content.startsWith(ALERT_HEADER));
+}
+
+/** Bring every row of one PR in the channel's latest 100 messages up to date with GitHub. */
+export function updatePullRows(client: Client, api: { get: GithubGet }, pull: PullRef): Promise<void> {
+	return oneAtATime(async () => {
+		const key = pullKey(pull);
+		const isLiveRow = (component: unknown) => {
+			const row = rowPull(component);
+			return !!row && pullKey(row) === key && !isMergedButton((component as Section).accessory);
+		};
+		const history = await (await prChannel(client)).messages.fetch({ limit: 100 });
+		const targets = [...history.values()]
+			.filter((message) => message.author.id === client.user?.id)
+			.map((message) => ({ message, components: message.components.map((component) => component.toJSON()) }))
+			.filter(({ components }) => isDigest(components) && components.some(isLiveRow));
+		if (!targets.length) return;
+		const updates = new Map([[key, await liveRow(api, pull)]]);
+		let failed = 0;
+		for (const { message, components } of targets) {
+			// As sent: discord.js leaves undefined keys in, which would make every row look changed.
+			const updated = JSON.parse(JSON.stringify(applyRowUpdates(components, updates)));
+			if (isDeepStrictEqual(updated, components)) continue;
+			try {
+				await message.edit({ components: updated as APIMessageTopLevelComponent[], allowedMentions: { parse: [] } });
+			} catch {
+				failed++;
+			}
+		}
+		if (failed) throw new Error(`could not edit ${failed} of ${targets.length} messages showing ${key}`);
+	});
 }
 
 /** Refresh only the right-clicked digest message; other parts of the same digest are not touched. */
@@ -518,6 +629,12 @@ export async function handleRefreshCommand(interaction: MessageContextMenuComman
 		return;
 	}
 	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+	await oneAtATime(() => refreshMessage(interaction, api, components));
+}
+
+async function refreshMessage(interaction: MessageContextMenuCommandInteraction, api: { get: GithubGet }, components: readonly unknown[]): Promise<void> {
+	const allowedMentions = { parse: [] as [] };
+	const target = interaction.targetMessage;
 	let updates: Map<string, RowUpdate>;
 	try {
 		updates = await fetchRowUpdates(api, components);

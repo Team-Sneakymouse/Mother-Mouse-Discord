@@ -513,7 +513,7 @@ test("GitHub receiver posts pull request and issue alerts once per delivery and 
 		app,
 		async () => ({ store, tracker }),
 		{ github: () => "secret", watchtower: () => undefined },
-		{ pull_request: alert, issues: alert },
+		{ pull_request: alert, issues: alert, check_run: alert },
 	);
 	const server = app.listen(0, "127.0.0.1");
 	await new Promise((resolve) => server.once("listening", resolve));
@@ -528,7 +528,8 @@ test("GitHub receiver posts pull request and issue alerts once per delivery and 
 		assert.equal((await issue({ action: "opened", number: 2 }, "issue-2")).status, 202);
 		assert.equal((await issue({ action: "opened", number: 2 }, "issue-2")).status, 200);
 		assert.equal((await issue({ action: "closed", number: 2 })).status, 204);
-		assert.deepEqual(posted, ["#1", "#2"]);
+		assert.equal((await fetch(url, signed("secret", JSON.stringify({ action: "opened", number: 3 }), "check_run"))).status, 202);
+		assert.deepEqual(posted, ["#1", "#2", "#3"]);
 	} finally {
 		await new Promise((resolve) => server.close(resolve));
 	}

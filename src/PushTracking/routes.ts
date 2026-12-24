@@ -16,13 +16,13 @@ export function validSignature(secret: string, body: Buffer, header: string | un
 type Ready = () => Promise<{ tracker: PushTracker; store: PushStore } | undefined>;
 
 /**
- * Handles one GitHub event type. Returns undefined for events that are not announced; `send`
+ * Handles one GitHub event type. Returns undefined for events that change nothing in Discord; `send`
  * runs only after the delivery is claimed, so redeliveries never post twice.
  */
 export type WebhookAlert = (payload: unknown) => { send(): Promise<unknown> } | undefined;
 
-/** Announcement handlers for GitHub events that are not part of push tracking. */
-export type WebhookAlerts = { pull_request?: WebhookAlert; issues?: WebhookAlert };
+/** Handlers for GitHub events that are not part of push tracking. */
+export type WebhookAlerts = { pull_request?: WebhookAlert; issues?: WebhookAlert; check_run?: WebhookAlert };
 
 /**
  * Registers `POST /github` and `POST /watchtower`. Call before any global body parser:
@@ -45,7 +45,7 @@ export function registerPushTrackingRoutes(
 		const event = req.get("X-GitHub-Event");
 		const delivery = req.get("X-GitHub-Delivery");
 		if (event === "ping") return void res.sendStatus(200);
-		const handler = event === "pull_request" ? alerts.pull_request : event === "issues" ? alerts.issues : undefined;
+		const handler = event === "pull_request" || event === "issues" || event === "check_run" ? alerts[event] : undefined;
 		if (event !== "push" && event !== "workflow_run" && !handler) return void res.sendStatus(204);
 		if (!delivery || delivery.length > 100) return void res.sendStatus(400);
 		let payload: unknown;
