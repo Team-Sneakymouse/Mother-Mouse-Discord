@@ -22,7 +22,8 @@ type Ready = () => Promise<{ tracker: PushTracker; store: PushStore } | undefine
 export type WebhookAlert = (payload: unknown) => { send(): Promise<unknown> } | undefined;
 
 /** Handlers for GitHub events that are not part of push tracking. */
-export type WebhookAlerts = { pull_request?: WebhookAlert; issues?: WebhookAlert; check_run?: WebhookAlert };
+const ALERT_EVENTS = ["pull_request", "issues", "check_run", "issue_comment"] as const;
+export type WebhookAlerts = { [event in (typeof ALERT_EVENTS)[number]]?: WebhookAlert };
 
 /**
  * Registers `POST /github` and `POST /watchtower`. Call before any global body parser:
@@ -45,7 +46,8 @@ export function registerPushTrackingRoutes(
 		const event = req.get("X-GitHub-Event");
 		const delivery = req.get("X-GitHub-Delivery");
 		if (event === "ping") return void res.sendStatus(200);
-		const handler = event === "pull_request" || event === "issues" || event === "check_run" ? alerts[event] : undefined;
+		const alertEvent = ALERT_EVENTS.find((name) => name === event);
+		const handler = alertEvent && alerts[alertEvent];
 		if (event !== "push" && event !== "workflow_run" && !handler) return void res.sendStatus(204);
 		if (!delivery || delivery.length > 100) return void res.sendStatus(400);
 		let payload: unknown;

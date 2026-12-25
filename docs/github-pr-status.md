@@ -74,9 +74,17 @@ row of that PR in each of them; older messages stay as they are.
 |---|---|
 | `pull_request`: closed, reopened, converted to draft, ready for review, edited | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
 | `check_run` by Greptile (`greptile-apps`), started | Green but disabled **Merge (in review)**; grey is kept for finished PRs |
-| `check_run` by Greptile, completed | The button for the live state, usually **Merge** |
+| `check_run` by Greptile, completed | The button for the live state and the review's verdict |
+| `issue_comment` by Greptile | The same; the verdict is written about two seconds after the check completed |
 
-Only the review blocks the button, whatever its verdict; CI checks do not. Messages
+When the PR's latest review advises against merging, the button is a red **Merge
+anyway**, which merges like **Merge**. Greptile's check succeeds either way, so the bot
+reads the wording above the findings in its summary comment: "Do not merge", "not safe
+to merge", "Fix … before merging" and similar (`DO_NOT_MERGE`). An unknown wording shows
+**Merge**. The verdict stays until Greptile reviews again, even after new commits. The
+daily digest and manual refresh show it too, at one extra request per open PR.
+
+Only a running review disables the button; CI checks do not. Messages
 posted during a review start out blocked. A push that starts another review keeps the
 button blocked until that one ends. GitHub lists no PRs on the check runs of forks, so
 a PR from a fork is not blocked.
@@ -92,8 +100,8 @@ memory, so the PR's other messages also name the Discord user instead of the bot
 GitHub account. If GitHub or Discord fails, the delivery returns 503 and can be
 redelivered by hand.
 
-The organization webhook must have the **Pull requests** and **Check runs** events
-enabled.
+The organization webhook must have the **Pull requests**, **Check runs** and **Issue
+comments** events enabled.
 
 ## New PR alerts
 

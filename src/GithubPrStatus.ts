@@ -138,13 +138,33 @@ function isInReview(pull: PullRef): boolean {
 	return !!review && Date.now() - review.since < REVIEW_LIMIT;
 }
 
-function pullButton(pull: PullRef & { draft: boolean }): ButtonBuilder {
+const REVIEW_AUTHOR = `${REVIEW_APP}[bot]`;
+// The review's check succeeds whatever the verdict; only the wording of its summary comment tells.
+const DO_NOT_MERGE =
+	/\b(?:do not merge|not (?:look |appear )?safe to merge|unsafe to merge|merge is unsafe|advise against merging|(?:merge|merging) is blocked|before merging)\b/i;
+
+/** Whether a review summary advises against merging. Only the verdict above the findings counts. */
+export function advisesAgainstMerging(summary: string): boolean {
+	return DO_NOT_MERGE.test(summary.split(/<h[23]>(?!Confidence)/)[0]);
+}
+
+const reviewCommentSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullish() });
+
+/** The verdict of the PR's latest code review; false without one. */
+async function isAdvisedAgainst(api: { get: GithubGet }, pull: PullRef): Promise<boolean> {
+	const comments = await pages(api, `/repos/${pull.repository}/issues/${pull.number}/comments`, {}, reviewCommentSchema);
+	const summary = comments.findLast(({ user, body }) => user?.login === REVIEW_AUTHOR && body?.includes("greptile_summary"));
+	return advisesAgainstMerging(summary?.body ?? "");
+}
+
+function pullButton(pull: PullRef & { draft: boolean; advisedAgainst?: boolean }): ButtonBuilder {
 	if (pull.draft) {
 		return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open draft").setURL(`https://github.com/${pull.repository}/pull/${pull.number}`);
 	}
 	const button = new ButtonBuilder().setCustomId(mergeId(pull));
 	// Still green: grey means the PR is done.
 	if (isInReview(pull)) return button.setStyle(ButtonStyle.Success).setLabel("Merge (in review)").setDisabled(true);
+	if (pull.advisedAgainst) return button.setStyle(ButtonStyle.Danger).setLabel("Merge anyway");
 	return button.setStyle(ButtonStyle.Success).setLabel("Merge");
 }
 
@@ -249,7 +269,7 @@ const pullRequestSchema = z.object({
 	user: z.object({ login: z.string() }).nullable(),
 	draft: z.boolean(),
 });
-export type OpenPullRequest = z.infer<typeof pullRequestSchema> & { repository: string };
+export type OpenPullRequest = z.infer<typeof pullRequestSchema> & { repository: string; advisedAgainst?: boolean };
 
 const pullRequestEventSchema = z.object({ action: z.string(), pull_request: pullRequestSchema, repository: repositorySchema });
 
@@ -303,6 +323,25 @@ export function reviewAlert(client: Client, api: { get: GithubGet }) {
 				for (const pull of pulls) await updatePullRows(client, api, pull);
 			},
 		};
+	};
+}
+
+const commentEventSchema = z.object({
+	issue: z.object({ number: z.number().int().positive(), pull_request: z.unknown().optional() }),
+	comment: z.object({ user: z.object({ login: z.string() }).nullable() }),
+	repository: repositorySchema,
+});
+
+/**
+ * Handler for GitHub `issue_comment` webhook events: the code review writes its verdict into its comment
+ * shortly after its check completed. Returns undefined for every other comment. Throws a ZodError for
+ * malformed payloads.
+ */
+export function reviewCommentAlert(client: Client, api: { get: GithubGet }) {
+	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
+		const { issue, comment, repository } = commentEventSchema.parse(payload);
+		if (!issue.pull_request || comment.user?.login !== REVIEW_AUTHOR) return;
+		return { send: () => updatePullRows(client, api, { repository: repository.full_name, number: issue.number }) };
 	};
 }
 
@@ -420,7 +459,10 @@ export async function collectOpenPullRequests(api: GithubApi): Promise<OpenPullR
 	const result: OpenPullRequest[] = [];
 	for (const repository of repositories) {
 		const pulls = await pages(api, `/repos/${repository.full_name}/pulls`, { state: "open", sort: "created", direction: "asc" }, pullRequestSchema);
-		result.push(...pulls.map((pull) => ({ repository: repository.full_name, ...pull })));
+		for (const item of pulls) {
+			const pull = { repository: repository.full_name, ...item };
+			result.push(pull.draft ? pull : { ...pull, advisedAgainst: await isAdvisedAgainst(api, pull) });
+		}
 	}
 	return result;
 }
@@ -554,7 +596,8 @@ async function liveRow(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdat
 		const issue = closedIssueSchema.parse((await api.get(`/repos/${pull.repository}/issues/${pull.number}`, { params: {} })).data);
 		return { state: "closed", text, button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
 	}
-	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft }).toJSON() };
+	const advisedAgainst = !live.draft && (await isAdvisedAgainst(api, pull));
+	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, advisedAgainst }).toJSON() };
 }
 
 /** Look up the live state of every PR in one digest message that is not already marked merged. */

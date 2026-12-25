@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { Client } from "discord.js";
 import GithubPrStatus, {
+	advisesAgainstMerging,
 	applyRowUpdates,
 	collectOpenPullRequests,
 	createDigestRunner,
@@ -19,6 +20,7 @@ import GithubPrStatus, {
 	markMerged,
 	pullRequestAlert,
 	reviewAlert,
+	reviewCommentAlert,
 } from "../src/GithubPrStatus.ts";
 
 test("real HTTP authentication, rate-limit, server and timeout failures are logged without posting or leaking credentials", async () => {
@@ -505,6 +507,7 @@ function refreshHarness(live: Record<number, { state?: string; merged?: boolean;
 	const gets: string[] = [];
 	const api = {
 		get: async (path: string) => {
+			if (path.endsWith("/comments")) return { data: [] };
 			gets.push(path);
 			const number = Number(path.split("/").at(-1));
 			const pull = live[number];
@@ -708,8 +711,10 @@ function liveChannel(number: number) {
 		},
 	};
 	const live: Record<string, unknown> = { ...pr(number), draft: false, state: "open", merged: false, merged_by: null };
+	const comments: { user: { login: string }; body: string }[] = [];
 	const api = {
 		get: async (path: string) => {
+			if (path === `/repos/Team-Sneakymouse/a/issues/${number}/comments`) return { data: comments };
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}`) return { data: { closed_by: { login: "gh-closer" } } };
 			assert.equal(path, `/repos/Team-Sneakymouse/a/pulls/${number}`);
 			return { data: live };
@@ -726,7 +731,7 @@ function liveChannel(number: number) {
 		const position = texts.filter((text) => text.includes("/pull/")).findIndex((text) => text.includes(`/pull/${number})`));
 		return { text: texts.filter((text) => text.includes("/pull/"))[position], button: buttons[position] };
 	};
-	return { client: client as never, api, live, messages, post, event, check, row };
+	return { client: client as never, api, live, comments, messages, post, event, check, row };
 }
 
 test("pull request events update every message showing that PR and leave other rows and messages alone", async () => {
@@ -796,6 +801,80 @@ test("the Merge button is blocked while the code review runs, also in messages p
 	Object.assign(live, { state: "closed", merged: true, merged_by: { login: "gh" } });
 	await review(check(3, "completed"))?.send();
 	assert.equal(row(0).button.label, "Merged by gh");
+});
+
+const summary = (verdict: string) =>
+	`<!-- greptile_summary -->\n\n<h2>Confidence Score: 4/5</h2>\n\n**[High impact]** Touches rewards\\.\n\n${verdict}\n\n<h2>Findings</h2>\n\n1. Do not merge two stacks`;
+
+test("only a verdict against merging counts, however it is worded", () => {
+	for (const verdict of [
+		"Do not merge. The midnight payout issue can cause party members to miss their cut.",
+		"Do not merge yet. The lift logic lacks tests.",
+		"This PR is not safe to merge because strain powers can persist.",
+		"Unsafe to merge. The HUD shows a stale winner.",
+		"Advise against merging. The blocker leaves Jimmy in front.",
+		"Merge is blocked because stacks may no longer be recognized.",
+		"Fix the protection left active by gun hits before merging.",
+	])
+		assert.equal(advisesAgainstMerging(summary(verdict)), true, verdict);
+	for (const verdict of [
+		"This PR is safe to merge.",
+		"Merge is not blocked by the listed finding.",
+		"Merging is not blocked.",
+		"No finding blocks merging. The open finding is marked as not blocking merging.",
+		"",
+	])
+		assert.equal(advisesAgainstMerging(summary(verdict)), false, verdict);
+});
+
+test("a verdict against merging turns the button into a red, working Merge anyway until a review approves", async () => {
+	const { client, api, comments, post, event, check, row } = liveChannel(46);
+	const pull = { repository: "Team-Sneakymouse/a", ...pr(46), draft: false };
+	post(formatPullRequestAlert(pull));
+	const comment = (login = "greptile-apps[bot]", issue: Record<string, unknown> = { number: 46, pull_request: {} }) =>
+		reviewCommentAlert(client, api)({ action: "edited", issue, comment: { user: { login } }, repository: repo("a") });
+	assert.equal(comment("dani"), undefined);
+	assert.equal(comment(undefined, { number: 46 }), undefined, "Comments on issues are ignored");
+
+	// The check completes before the verdict is written.
+	await reviewAlert(client, api)(check(1, "in_progress"))?.send();
+	comments.push(
+		{ user: { login: "greptile-apps[bot]" }, body: "<!-- greptile_summary -->" },
+		{ user: { login: "dani" }, body: "greptile_summary: this is safe to merge" },
+	);
+	await reviewAlert(client, api)(check(1, "completed"))?.send();
+	assert.equal(row(0).button.label, "Merge");
+	comments[0].body = summary("Do not merge. It is broken.");
+	await comment()?.send();
+	const { button } = row(0);
+	assert.deepEqual([button.label, button.style, !!button.disabled, button.custom_id], ["Merge anyway", 4, false, "ghpr-merge:a:46"]);
+
+	await reviewAlert(client, api)(check(2, "in_progress"))?.send();
+	assert.equal(row(0).button.label, "Merge (in review)");
+	await reviewAlert(client, api)(check(2, "completed"))?.send();
+	comments[0].body = summary("This PR is safe to merge.");
+	await comment()?.send();
+	assert.deepEqual([row(0).button.label, row(0).button.style], ["Merge", 3]);
+	await pullRequestAlert(client, api)(event("edited"))?.send();
+	assert.equal(row(0).button.label, "Merge");
+});
+
+test("the daily digest shows the review verdict too", async () => {
+	const open = { ...pr(1), draft: false };
+	const pulls = await collectOpenPullRequests({
+		get: async (path) => {
+			if (path.startsWith("/orgs/")) return { data: [repo("a")] };
+			if (path.endsWith("/pulls")) return { data: [open, { ...open, number: 2 }] };
+			return { data: path.includes("/issues/1/") ? [{ user: { login: "greptile-apps[bot]" }, body: summary("Do not merge.") }] : [] };
+		},
+	});
+	assert.deepEqual(
+		inspect(formatDigest(pulls)[0]).buttons.map(({ label, style }) => [label, style]),
+		[
+			["Merge anyway", 4],
+			["Merge", 3],
+		],
+	);
 });
 
 test("a review whose end was never reported stops blocking the button", async () => {
