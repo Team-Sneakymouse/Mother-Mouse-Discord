@@ -72,7 +72,7 @@ row of that PR in each of them; older messages stay as they are.
 
 | Event | Effect on the row |
 |---|---|
-| `pull_request`: closed, reopened, converted to draft, ready for review, edited | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
+| `pull_request`: closed, reopened, converted to draft, ready for review, edited, new commits | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
 | `check_run` by Greptile (`greptile-apps`), started | Green but disabled **Merge (in review)**; grey is kept for finished PRs |
 | `check_run` by Greptile, completed | The button for the live state and the review's verdict |
 | `issue_comment` by Greptile | The same; the verdict is written about two seconds after the check completed |
@@ -81,8 +81,13 @@ When the PR's latest review advises against merging, the button is a red **Merge
 anyway**, which merges like **Merge**. Greptile's check succeeds either way, so the bot
 reads the wording above the findings in its summary comment: "Do not merge", "not safe
 to merge", "Fix … before merging" and similar (`DO_NOT_MERGE`). An unknown wording shows
-**Merge**. The verdict stays until Greptile reviews again, even after new commits. The
-daily digest and manual refresh show it too, at one extra request per open PR.
+**Merge**. The daily digest and manual refresh show the verdict too, at one or two extra
+requests per open PR.
+
+Greptile does not review again after a push, so any commit after the verdict is taken as
+the fix and brings back the green **Merge**. The bot compares the head commit's committer
+date with the last edit of Greptile's comment. A commit made before the verdict, for
+example while the review was running, leaves the button red.
 
 Only a running review disables the button; CI checks do not. Messages
 posted during a review start out blocked. A push that starts another review keeps the

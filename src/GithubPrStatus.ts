@@ -148,13 +148,20 @@ export function advisesAgainstMerging(summary: string): boolean {
 	return DO_NOT_MERGE.test(summary.split(/<h[23]>(?!Confidence)/)[0]);
 }
 
-const reviewCommentSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullish() });
+const reviewCommentSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullish(), updated_at: z.string() });
+const commitSchema = z.object({ commit: z.object({ committer: z.object({ date: z.string() }) }) });
 
-/** The verdict of the PR's latest code review; false without one. */
-async function isAdvisedAgainst(api: { get: GithubGet }, pull: PullRef): Promise<boolean> {
+/**
+ * Whether the PR's latest code review advises against merging and nothing was committed since. Pushes do
+ * not start another review, so any later commit is taken as the fix.
+ */
+async function isAdvisedAgainst(api: { get: GithubGet }, pull: PullRef & { head: { sha: string } }): Promise<boolean> {
 	const comments = await pages(api, `/repos/${pull.repository}/issues/${pull.number}/comments`, {}, reviewCommentSchema);
 	const summary = comments.findLast(({ user, body }) => user?.login === REVIEW_AUTHOR && body?.includes("greptile_summary"));
-	return advisesAgainstMerging(summary?.body ?? "");
+	if (!summary || !advisesAgainstMerging(summary.body ?? "")) return false;
+	// Compared by time, not by reviewed commit: one pushed during the review does not answer its verdict.
+	const { commit } = commitSchema.parse((await api.get(`/repos/${pull.repository}/commits/${pull.head.sha}`, { params: {} })).data);
+	return Date.parse(commit.committer.date) <= Date.parse(summary.updated_at);
 }
 
 function pullButton(pull: PullRef & { draft: boolean; advisedAgainst?: boolean }): ButtonBuilder {
@@ -268,13 +275,14 @@ const pullRequestSchema = z.object({
 	title: z.string(),
 	user: z.object({ login: z.string() }).nullable(),
 	draft: z.boolean(),
+	head: z.object({ sha: z.string() }),
 });
 export type OpenPullRequest = z.infer<typeof pullRequestSchema> & { repository: string; advisedAgainst?: boolean };
 
 const pullRequestEventSchema = z.object({ action: z.string(), pull_request: pullRequestSchema, repository: repositorySchema });
 
 /** Actions that change what a PR row shows. */
-const ROW_ACTIONS = new Set(["closed", "reopened", "converted_to_draft", "ready_for_review", "edited"]);
+const ROW_ACTIONS = new Set(["closed", "reopened", "converted_to_draft", "ready_for_review", "edited", "synchronize"]);
 
 /**
  * Handler for GitHub `pull_request` webhook events: returns how to announce a newly opened PR (except
@@ -596,7 +604,7 @@ async function liveRow(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdat
 		const issue = closedIssueSchema.parse((await api.get(`/repos/${pull.repository}/issues/${pull.number}`, { params: {} })).data);
 		return { state: "closed", text, button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
 	}
-	const advisedAgainst = !live.draft && (await isAdvisedAgainst(api, pull));
+	const advisedAgainst = !live.draft && (await isAdvisedAgainst(api, { ...pull, head: live.head }));
 	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, advisedAgainst }).toJSON() };
 }
 

@@ -479,7 +479,7 @@ test("markMerged only touches the matching button", () => {
 });
 
 const repo = (name: string) => ({ full_name: `Team-Sneakymouse/${name}`, private: true });
-const pr = (number: number) => ({ number, title: `Change ${number}`, user: { login: "author" }, draft: true });
+const pr = (number: number) => ({ number, title: `Change ${number}`, user: { login: "author" }, draft: true, head: { sha: "abc123" } });
 
 test("collects every repository and open PR page, including private repositories and drafts", async () => {
 	const calls: { path: string; params: Record<string, unknown> }[] = [];
@@ -634,7 +634,7 @@ test("pull request alerts announce only newly opened PRs, in the PR channel, wit
 		channels: { fetch: async (id: string) => ({ isSendable: () => true, send: async (message: unknown) => sent.push({ channel: id, message }) }) },
 	};
 	const alert = pullRequestAlert(client as never, { get: async () => assert.fail("announcing needs no lookup") });
-	for (const action of ["synchronize", "labeled", "assigned"]) assert.equal(alert(pullRequestEvent(action)), undefined);
+	for (const action of ["labeled", "assigned"]) assert.equal(alert(pullRequestEvent(action)), undefined);
 	const dependabot = pullRequestEvent("opened");
 	dependabot.pull_request.user = { login: "dependabot[bot]" };
 	assert.equal(alert(dependabot), undefined, "Dependabot PRs are left to the daily digest");
@@ -711,10 +711,12 @@ function liveChannel(number: number) {
 		},
 	};
 	const live: Record<string, unknown> = { ...pr(number), draft: false, state: "open", merged: false, merged_by: null };
-	const comments: { user: { login: string }; body: string }[] = [];
+	const comments: { user: { login: string }; body: string; updated_at: string }[] = [];
+	const committer = { date: "2026-12-25T17:58:00Z" };
 	const api = {
 		get: async (path: string) => {
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}/comments`) return { data: comments };
+			if (path === "/repos/Team-Sneakymouse/a/commits/abc123") return { data: { commit: { committer } } };
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}`) return { data: { closed_by: { login: "gh-closer" } } };
 			assert.equal(path, `/repos/Team-Sneakymouse/a/pulls/${number}`);
 			return { data: live };
@@ -731,7 +733,7 @@ function liveChannel(number: number) {
 		const position = texts.filter((text) => text.includes("/pull/")).findIndex((text) => text.includes(`/pull/${number})`));
 		return { text: texts.filter((text) => text.includes("/pull/"))[position], button: buttons[position] };
 	};
-	return { client: client as never, api, live, comments, messages, post, event, check, row };
+	return { client: client as never, api, live, comments, committer, messages, post, event, check, row };
 }
 
 test("pull request events update every message showing that PR and leave other rows and messages alone", async () => {
@@ -827,8 +829,9 @@ test("only a verdict against merging counts, however it is worded", () => {
 		assert.equal(advisesAgainstMerging(summary(verdict)), false, verdict);
 });
 
-test("a verdict against merging turns the button into a red, working Merge anyway until a review approves", async () => {
-	const { client, api, comments, post, event, check, row } = liveChannel(46);
+test("a verdict against merging turns the button into a red, working Merge anyway until a commit or review follows", async () => {
+	const { client, api, comments, committer, post, event, check, row } = liveChannel(46);
+	const updated_at = "2026-12-25T18:01:14Z";
 	const pull = { repository: "Team-Sneakymouse/a", ...pr(46), draft: false };
 	post(formatPullRequestAlert(pull));
 	const comment = (login = "greptile-apps[bot]", issue: Record<string, unknown> = { number: 46, pull_request: {} }) =>
@@ -839,8 +842,8 @@ test("a verdict against merging turns the button into a red, working Merge anywa
 	// The check completes before the verdict is written.
 	await reviewAlert(client, api)(check(1, "in_progress"))?.send();
 	comments.push(
-		{ user: { login: "greptile-apps[bot]" }, body: "<!-- greptile_summary -->" },
-		{ user: { login: "dani" }, body: "greptile_summary: this is safe to merge" },
+		{ user: { login: "greptile-apps[bot]" }, body: "<!-- greptile_summary -->", updated_at },
+		{ user: { login: "dani" }, body: "greptile_summary: this is safe to merge", updated_at },
 	);
 	await reviewAlert(client, api)(check(1, "completed"))?.send();
 	assert.equal(row(0).button.label, "Merge");
@@ -849,6 +852,18 @@ test("a verdict against merging turns the button into a red, working Merge anywa
 	const { button } = row(0);
 	assert.deepEqual([button.label, button.style, !!button.disabled, button.custom_id], ["Merge anyway", 4, false, "ghpr-merge:a:46"]);
 
+	// A commit made while the review was still running does not answer its verdict; a later one does.
+	committer.date = "2026-12-25T17:59:01Z";
+	await pullRequestAlert(client, api)(event("synchronize"))?.send();
+	assert.equal(row(0).button.label, "Merge anyway");
+	committer.date = "2026-12-25T18:21:11Z";
+	await pullRequestAlert(client, api)(event("synchronize"))?.send();
+	assert.deepEqual([row(0).button.label, row(0).button.style], ["Merge", 3]);
+
+	// Another review that still objects counts again.
+	comments[0].updated_at = "2026-12-25T18:30:00Z";
+	await comment()?.send();
+	assert.equal(row(0).button.label, "Merge anyway");
 	await reviewAlert(client, api)(check(2, "in_progress"))?.send();
 	assert.equal(row(0).button.label, "Merge (in review)");
 	await reviewAlert(client, api)(check(2, "completed"))?.send();
@@ -865,7 +880,9 @@ test("the daily digest shows the review verdict too", async () => {
 		get: async (path) => {
 			if (path.startsWith("/orgs/")) return { data: [repo("a")] };
 			if (path.endsWith("/pulls")) return { data: [open, { ...open, number: 2 }] };
-			return { data: path.includes("/issues/1/") ? [{ user: { login: "greptile-apps[bot]" }, body: summary("Do not merge.") }] : [] };
+			if (path.includes("/commits/")) return { data: { commit: { committer: { date: "2026-12-25T17:58:00Z" } } } };
+			const review = { user: { login: "greptile-apps[bot]" }, body: summary("Do not merge."), updated_at: "2026-12-25T18:01:14Z" };
+			return { data: path.includes("/issues/1/") ? [review] : [] };
 		},
 	});
 	assert.deepEqual(
