@@ -41,7 +41,8 @@ export function threadSink(client: Client, threadId = DEV_UPDATE_THREAD): Messag
 	};
 }
 
-const jobsSchema = z.object({ jobs: z.array(z.object({ name: z.string(), conclusion: z.string().nullable() })) });
+const outcome = z.object({ name: z.string(), conclusion: z.string().nullable() });
+const jobsSchema = z.object({ jobs: z.array(outcome.extend({ steps: z.array(outcome).optional() })) });
 
 /** Job lookup through the Actions API. Short timeout: it runs while GitHub waits for the webhook response. */
 export function githubRunJobs(token: string): RunJobs {

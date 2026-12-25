@@ -67,21 +67,26 @@ export const watchtowerSchema = z.object({
 export type ArtifactUpdate = { id: string; status: StageStatus; text: string };
 
 /** A job of a workflow run attempt, as listed by GitHub's Actions API. */
-export type RunJob = { name: string; conclusion: string | null };
+export type RunJob = { name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] };
 /** Lists the jobs of one workflow run attempt. */
 export type RunJobs = (repo: string, run: number, attempt: number) => Promise<RunJob[]>;
 
 /**
- * The shared `ci` workflows start with a gate job with the ID `changes`; on a docs-only push it
- * succeeds and skips every other job. GitHub still reports such a run as a success.
- * The Actions API lists job names, not IDs: the gate must have no `name:`, so that its name is its ID.
- * Reusable workflow jobs are named `<caller job> / <job>`. Contract: docs/push-tracking.md.
+ * Workflows skip a docs-only push in one of two ways, and GitHub reports both runs as a success.
+ * Contract: docs/push-tracking.md.
+ * - A gate job with the ID `changes` succeeds and skips the jobs behind it. The Actions API lists job names, not IDs:
+ *   the gate must have no `name:`, so that its name is its ID. Reusable workflow jobs are named `<caller job> / <job>`.
+ * - A job checks for itself and, instead of working, runs only the step named `SKIP_STEP`.
  */
 const GATE = /(?:^|\/ )changes$/;
+const SKIP_STEP = "Skip documentation-only push";
 export function docsOnly(jobs: RunJob[]): boolean {
-	const gate = jobs.filter((job) => GATE.test(job.name));
-	const rest = jobs.filter((job) => !GATE.test(job.name));
-	return gate.length > 0 && gate.every((job) => job.conclusion === "success") && rest.length > 0 && rest.every((job) => job.conclusion === "skipped");
+	const succeeded = jobs.filter((job) => job.conclusion === "success");
+	const gates = succeeded.filter((job) => GATE.test(job.name));
+	const skipped = succeeded.filter((job) => job.steps?.some((step) => step.name === SKIP_STEP && step.conclusion === "success"));
+	const behindGate = jobs.filter((job) => job.conclusion === "skipped" && !GATE.test(job.name));
+	const idle = new Set([...gates, ...skipped, ...behindGate]);
+	return idle.size === jobs.length && (skipped.length > 0 || (gates.length > 0 && behindGate.length > 0));
 }
 
 export interface MessageSink {

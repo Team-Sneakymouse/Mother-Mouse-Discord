@@ -58,7 +58,11 @@ Authentication failures receive 401, invalid payloads 400, and a full queue or
 missing token 503. The queue retains at most 10,000 events, evicting finished events
 when needed. A bot restart clears pending work, progress, and deduplication.
 
-The worker polls every five seconds and processes accepted events in order.
+An accepted event starts the worker, which processes events in order until the queue is
+empty or the next event waits for a retry. A five-second interval picks up due retries.
+Publishers upload the POM just after the JAR, so while the
+POM or metadata is not found, an event's first attempt looks again for up to 3.75 seconds
+before it counts as failed.
 Missing POMs or metadata and failed uploads are retried up to 12 processing attempts,
 with delays from five seconds to five minutes. A delayed earlier event blocks later
 events to prevent retries replacing a newer deployment. Targets are snapshotted on
