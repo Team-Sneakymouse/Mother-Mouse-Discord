@@ -58,6 +58,7 @@ function memoryStore(): EventStore & { jobs: WebhookJob[] } {
 	};
 }
 const now = new Date("2026-10-12T11:00:00Z").getTime();
+const noWait = async () => {};
 function fakeService() {
 	const calls: { server: string; id: string; options: unknown }[] = [];
 	const announcements: { server: string; id: string; version: string }[] = [];
@@ -185,6 +186,9 @@ test("an unreadable POM retries silently and is ignored when it becomes readable
 			notifications.push(content);
 		},
 		() => now,
+		undefined,
+		undefined,
+		noWait,
 	);
 	await worker.tick();
 	assert.equal(store.jobs[0].status, "pending");
@@ -330,6 +334,9 @@ test("missing POM is retried later and unsupported deployment properties are ign
 		() => service as unknown as PluginDeployment,
 		async () => {},
 		() => now,
+		undefined,
+		undefined,
+		noWait,
 	);
 	await worker.tick();
 	assert.equal(store.jobs[0].attempts, 1);
@@ -434,6 +441,68 @@ test("delayed earlier events block later events to preserve release ordering", a
 	assert.equal(calls.length, 0);
 });
 
+test("one tick works through the queue in acceptance order and stops at a job waiting for its retry", async () => {
+	const store = memoryStore();
+	const upload = (id: string) => ({ ...event, id: crypto.randomUUID(), path: `io/github/team-sneakymouse/${id}/1.0/${id}-1.0.jar` });
+	for (const id of ["First", "Second", "Broken", "Last"]) await store.accept(upload(id));
+	const { service, calls } = fakeService();
+	(service as any).artifact = async () => ({ types: ["paper-plugin"] });
+	service.servers = async () => [{ identifier: "dev-one", name: "Dev one" }];
+	let broken = true;
+	service.deploy = async (server, id, options) => {
+		if (id === "Broken" && broken) throw new Error("Upload failed");
+		calls.push({ server, id, options });
+		return { id, version: "1.0" };
+	};
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async () => {},
+		() => now,
+	);
+	await worker.tick();
+	assert.deepEqual(
+		calls.map((call) => call.id),
+		["First", "Second"],
+	);
+	assert.deepEqual(
+		store.jobs.map((job) => job.status),
+		["completed", "completed", "pending", "pending"],
+	);
+	broken = false;
+	store.jobs[2].next_attempt = new Date(now).toISOString();
+	await worker.tick();
+	assert.deepEqual(
+		calls.map((call) => call.id),
+		["First", "Second", "Broken", "Last"],
+	);
+});
+
+test("the first attempt waits for a POM that is uploaded right after its JAR", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service, calls } = fakeService();
+	let lookups = 0;
+	(service as any).artifact = async () => {
+		if (++lookups < 3) throw new Error("HTTP 404");
+		return { types: ["paper-plugin"] };
+	};
+	const waits: number[] = [];
+	await new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async () => {},
+		() => now,
+		undefined,
+		undefined,
+		async (ms) => void waits.push(ms),
+	).tick();
+	assert.deepEqual(waits, [250, 500]);
+	assert.equal(store.jobs[0].status, "completed");
+	assert.equal(store.jobs[0].attempts, 0, "Waiting for the POM is not a failed attempt");
+	assert.equal(calls.length, 2);
+});
+
 test("retry limit records pre-deployment failures without claiming an upload was attempted", async () => {
 	const store = memoryStore();
 	await store.accept(event);
@@ -460,7 +529,13 @@ test("HTTP receiver authenticates, validates, filters, and deduplicates in memor
 	const store = memoryStore();
 	let configuredToken: string | undefined = "secret";
 	const app = express();
-	registerReposiliteRoute(app, store, () => configuredToken);
+	let started = 0;
+	registerReposiliteRoute(
+		app,
+		store,
+		() => configuredToken,
+		() => started++,
+	);
 	const http = app.listen(0, "127.0.0.1");
 	await new Promise<void>((resolve) => http.once("listening", resolve));
 	const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/reposilite`;
@@ -488,6 +563,7 @@ test("HTTP receiver authenticates, validates, filters, and deduplicates in memor
 		assert.equal(await send({ ...event, id: "e4fa61fb-1eb1-45e2-9c58-70d4af566431", repository: "sneakymouse" }), 202);
 		assert.equal(store.jobs.length, 2);
 		assert.equal(store.jobs[1].payload.repository, "sneakymouse");
+		assert.equal(started, 2, "Only newly queued events start the worker");
 		configuredToken = undefined;
 		assert.equal(await send(), 503);
 		configuredToken = "secret";

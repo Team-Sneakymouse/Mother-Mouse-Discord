@@ -183,6 +183,28 @@ test("docs-only detection needs a successful gate and every other job skipped", 
 	assert.equal(docsOnly([job("check-changes", "success"), job("publish", "skipped")]), false, "Only the exact job ID counts");
 });
 
+test("docs-only detection recognises jobs that ran only their skip step", () => {
+	const job = (name: string, skip: string | null, conclusion = "success"): RunJob => ({
+		name,
+		conclusion,
+		steps: [
+			{ name: "Check for changes outside skip-paths", conclusion: "success" },
+			{ name: "Skip documentation-only push", conclusion: skip },
+			{ name: "Build and publish", conclusion: skip === "success" ? "skipped" : conclusion },
+		],
+	});
+	const gate = { name: "deploy / changes", conclusion: "success" };
+	const deploy = (conclusion: string) => ({ name: "deploy / deploy", conclusion });
+	assert.equal(docsOnly([job("publish / publish", "success")]), true);
+	assert.equal(docsOnly([job("publish / publish", "skipped")]), false);
+	assert.equal(docsOnly([job("publish / publish", "success", "failure")]), false);
+	assert.equal(docsOnly([job("paper / publish", "success"), job("fabric / publish", "success")]), true);
+	assert.equal(docsOnly([job("paper / publish", "success"), job("fabric / publish", "skipped")]), false, "Every job must have skipped");
+	assert.equal(docsOnly([job("publish / publish", "success"), gate, deploy("skipped")]), true, "Both forms in one run");
+	assert.equal(docsOnly([job("publish / publish", "success"), gate, deploy("success")]), false);
+	assert.equal(docsOnly([job("publish / publish", "skipped"), gate, deploy("skipped")]), false);
+});
+
 test("deployments match release commit prefixes and include earlier pushes that never deployed", async () => {
 	const { tracker, discord, store } = setup();
 	await tracker.push(pushEvent(sha(1), sha(0)));

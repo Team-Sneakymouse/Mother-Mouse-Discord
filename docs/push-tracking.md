@@ -68,20 +68,25 @@ are matched as SHA prefixes.
 
 ### Docs-only runs
 
-GitHub reports a run whose gate skipped all the work as a success. The bot shows it
+GitHub reports a run that skipped all its work as a success. The bot shows it
 as `skipped (docs-only)` instead: for every successful run it lists the run's jobs
-(Actions API, `GITHUB_TOKEN`) and checks that the gate job succeeded and every other
-job was skipped. A failed lookup keeps the run's own result.
+and their steps (Actions API, `GITHUB_TOKEN`) and checks that no job did any work.
+A failed lookup keeps the run's own result.
 
-The contract with the workflows (`Team-Sneakymouse/ci` `docker-deploy.yml` and
-`gradle-publish.yml`, and any workflow with its own gate, such as
-craftengine-resources' `candidate.yml` and `validate.yml`):
+A workflow says so in one of two ways. A run may mix them.
+
+**A skip step**, used by `Team-Sneakymouse/ci` `gradle-publish.yml`: the job checks for
+itself, and on a docs-only push runs a step named exactly `Skip documentation-only push`
+instead of its work. On any other push that step is skipped.
+
+**A gate job**, used by `Team-Sneakymouse/ci` `docker-deploy.yml` and any workflow with
+its own gate, such as craftengine-resources' `candidate.yml` and `validate.yml`:
 
 - The gate job has the ID `changes` and **no `name:`**. The Actions API lists job
   names, not IDs, so a `name:` or another ID turns docs-only skips into "success".
 - In a reusable workflow the job is listed as `<caller job> / changes`, which also
   matches. Deeper nesting matches as long as the name ends in `/ changes`.
-- Every other job of the run is skipped when the gate says no.
+- Every job behind the gate is skipped when the gate says no.
 
 A push that starts no workflow at all (path filters, `paths-ignore`) gets no CI
 line and stays in the "pushed" color.

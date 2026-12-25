@@ -1,10 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { type Client, MessageFlags } from "discord.js";
 import express, { type Express } from "express";
 import { z } from "zod";
 import { createGithubApi } from "./GithubPrStatus.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
-import { type ArtifactSource, type Deployment, isProxy, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
+import { type Artifact, type ArtifactSource, type Deployment, isProxy, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
 
 export const DEV_UPDATE_THREAD = "1561330944395313255";
 export const DEV_SCOPE = ["Lords of Minecraft", "Dev Server"];
@@ -16,6 +17,8 @@ export const RESOURCEBUILDER_PLUGINS = ["sneakydb", "SneakyResourceOps"];
  * files, so artifacts are read through the configured `MAVEN_REPOSITORY`, not through the event's name.
  */
 export const UPLOAD_REPOSITORIES = ["releases", "sneakymouse"];
+/** Milliseconds between looks for a new upload's POM, 3.75 s in total. */
+const POM_WAITS = [250, 500, 1000, 2000];
 const eventSchema = z.object({
 	event: z.literal("artifact.uploaded"),
 	schemaVersion: z.literal(1),
@@ -122,47 +125,68 @@ export class ReposiliteWorker {
 		private now: () => number = Date.now,
 		private tracker?: DeploymentTracker,
 		private commitSubject?: CommitSubject,
+		private sleep: (ms: number) => Promise<unknown> = setTimeout,
 	) {}
+	/** Processes jobs until the queue is empty or the next job waits for its retry time. */
 	async tick(): Promise<void> {
 		if (this.running) return;
 		this.running = true;
 		try {
-			// Keep acceptance order, including delayed retries, so an older release cannot overtake a newer event.
-			const job = await this.store.next();
-			if (!job || new Date(job.next_attempt).getTime() > this.now()) return;
-			try {
-				await this.process(job);
-			} catch (error) {
-				const attempts = job.attempts + 1;
-				const terminal = attempts >= 12;
-				const lastError = error instanceof Error ? error.message : "Unexpected deployment error";
-				await this.store.update(job.id, {
-					attempts,
-					status: terminal ? "failed" : "pending",
-					last_error: lastError,
-					next_attempt: new Date(this.now() + Math.min(300_000, 5000 * 2 ** (attempts - 1))).toISOString(),
-				});
-				if (terminal) {
-					console.error(`Reposilite: deployment failed for ${job.payload.path}: ${lastError}`);
-					if (job.notified) {
-						await this.report(
-							job,
-							"failure",
-							`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
-						);
-					}
-				} else if (job.notified) {
-					// Eligibility checks also retry; only update Discord after deployment preparation succeeded.
-					await this.report(
-						job,
-						"running",
-						`Automatic deployment of \`${job.payload.path}\` is waiting to retry (attempt ${attempts}/12). ${job.completed.length}/${job.targets?.length ?? "?"} server(s) completed.`,
-					);
-				}
+			while (true) {
+				// Keep acceptance order, including delayed retries, so an older release cannot overtake a newer event.
+				const job = await this.store.next();
+				if (!job || new Date(job.next_attempt).getTime() > this.now()) return;
+				await this.attempt(job);
 			}
 		} finally {
 			this.running = false;
 		}
+	}
+	private async attempt(job: WebhookJob): Promise<void> {
+		try {
+			await this.process(job);
+		} catch (error) {
+			const attempts = job.attempts + 1;
+			const terminal = attempts >= 12;
+			const lastError = error instanceof Error ? error.message : "Unexpected deployment error";
+			await this.store.update(job.id, {
+				attempts,
+				status: terminal ? "failed" : "pending",
+				last_error: lastError,
+				next_attempt: new Date(this.now() + Math.min(300_000, 5000 * 2 ** (attempts - 1))).toISOString(),
+			});
+			if (terminal) {
+				console.error(`Reposilite: deployment failed for ${job.payload.path}: ${lastError}`);
+				if (job.notified) {
+					await this.report(
+						job,
+						"failure",
+						`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
+					);
+				}
+			} else if (job.notified) {
+				// Eligibility checks also retry; only update Discord after deployment preparation succeeded.
+				await this.report(
+					job,
+					"running",
+					`Automatic deployment of \`${job.payload.path}\` is waiting to retry (attempt ${attempts}/12). ${job.completed.length}/${job.targets?.length ?? "?"} server(s) completed.`,
+				);
+			}
+		}
+	}
+	/**
+	 * Gradle uploads the POM just after the JAR whose event started this job, so the first attempt waits for it briefly
+	 * instead of failing into the retry schedule.
+	 */
+	private async artifact(service: PluginDeployment, job: WebhookJob, id: string, version: string): Promise<Artifact | undefined> {
+		for (const wait of job.attempts === 0 ? POM_WAITS : []) {
+			try {
+				return await service.artifact(id, version);
+			} catch {
+				await this.sleep(wait);
+			}
+		}
+		return service.artifact(id, version);
 	}
 	private async process(job: WebhookJob): Promise<void> {
 		const uploaded = uploadedArtifact(job.payload);
@@ -172,7 +196,7 @@ export class ReposiliteWorker {
 		}
 		const service = this.service();
 		// A missing POM or metadata throws and gets retried; an explicit unsupported/missing property is ignored.
-		const artifact = await service.artifact(uploaded.id, uploaded.version);
+		const artifact = await this.artifact(service, job, uploaded.id, uploaded.version);
 		// Velocity plugins are deployed manually until there is a dev proxy; dual-platform JARs still reach Paper dev servers.
 		if (!artifact || artifact.types.every((type) => type === "velocity-plugin")) {
 			await this.store.update(job.id, { status: "ignored" });
@@ -293,6 +317,8 @@ export function registerReposiliteRoute(
 	server: Express,
 	store: EventStore,
 	token: () => string | undefined = () => process.env.REPOSILITE_WEBHOOK_TOKEN,
+	/** Called after a new event was queued and answered. */
+	accepted: () => void = () => {},
 ): void {
 	server.post("/reposilite", express.json({ limit: "16kb" }), async (req, res) => {
 		const expected = token();
@@ -316,7 +342,9 @@ export function registerReposiliteRoute(
 			return;
 		}
 		try {
-			res.sendStatus((await store.accept(result.data)) ? 202 : 200);
+			const queued = await store.accept(result.data);
+			res.sendStatus(queued ? 202 : 200);
+			if (queued) accepted();
 		} catch (error) {
 			console.error("Reposilite: could not queue webhook event");
 			res.sendStatus(error instanceof Error && error.message.startsWith("Event ID") ? 409 : 503);
@@ -326,11 +354,6 @@ export function registerReposiliteRoute(
 
 export default function ReposiliteWebhook(client: Client, server: Express, tracker?: DeploymentTracker): void {
 	const store = new MemoryEventStore();
-	registerReposiliteRoute(server, store);
-	if (!process.env.REPOSILITE_WEBHOOK_TOKEN) {
-		console.log("Reposilite: webhook disabled until REPOSILITE_WEBHOOK_TOKEN is configured");
-		return;
-	}
 	const worker = new ReposiliteWorker(
 		store,
 		() => {
@@ -348,6 +371,12 @@ export default function ReposiliteWebhook(client: Client, server: Express, track
 	const tick = () => {
 		void worker.tick().catch(() => console.error("Reposilite: queue processing failed; will retry"));
 	};
+	registerReposiliteRoute(server, store, undefined, tick);
+	if (!process.env.REPOSILITE_WEBHOOK_TOKEN) {
+		console.log("Reposilite: webhook disabled until REPOSILITE_WEBHOOK_TOKEN is configured");
+		return;
+	}
+	// New events start the worker themselves; the interval picks up retries.
 	setInterval(tick, 5000).unref();
 	tick();
 }
