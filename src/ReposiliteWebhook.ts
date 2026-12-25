@@ -176,13 +176,14 @@ export class ReposiliteWorker {
 	}
 	/**
 	 * Gradle uploads the POM just after the JAR whose event started this job, so the first attempt waits for it briefly
-	 * instead of failing into the retry schedule.
+	 * instead of failing into the retry schedule. Only "not found" means it is still on its way.
 	 */
 	private async artifact(service: PluginDeployment, job: WebhookJob, id: string, version: string): Promise<Artifact | undefined> {
 		for (const wait of job.attempts === 0 ? POM_WAITS : []) {
 			try {
 				return await service.artifact(id, version);
-			} catch {
+			} catch (error) {
+				if ((error as Error).cause !== 404) throw error;
 				await this.sleep(wait);
 			}
 		}

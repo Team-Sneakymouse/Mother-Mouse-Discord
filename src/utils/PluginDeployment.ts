@@ -140,7 +140,7 @@ export class PluginDeployment {
 
 	private async get(url: string, init: RequestInit = {}): Promise<Response> {
 		const response = await this.request(url, { ...init, signal: AbortSignal.timeout(120_000) });
-		if (!response.ok) throw new Error(`Request failed (HTTP ${response.status})`);
+		if (!response.ok) throw new Error(`Request failed (HTTP ${response.status})`, { cause: response.status });
 		return response;
 	}
 

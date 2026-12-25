@@ -484,7 +484,7 @@ test("the first attempt waits for a POM that is uploaded right after its JAR", a
 	const { service, calls } = fakeService();
 	let lookups = 0;
 	(service as any).artifact = async () => {
-		if (++lookups < 3) throw new Error("HTTP 404");
+		if (++lookups < 3) throw new Error("Request failed (HTTP 404)", { cause: 404 });
 		return { types: ["paper-plugin"] };
 	};
 	const waits: number[] = [];
@@ -501,6 +501,29 @@ test("the first attempt waits for a POM that is uploaded right after its JAR", a
 	assert.equal(store.jobs[0].status, "completed");
 	assert.equal(store.jobs[0].attempts, 0, "Waiting for the POM is not a failed attempt");
 	assert.equal(calls.length, 2);
+});
+
+test("the first attempt does not wait after an error other than a missing file", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service } = fakeService();
+	let lookups = 0;
+	(service as any).artifact = async () => {
+		lookups++;
+		throw new DOMException("The operation timed out.", "TimeoutError");
+	};
+	await new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async () => {},
+		() => now,
+		undefined,
+		undefined,
+		async () => assert.fail("Must not wait"),
+	).tick();
+	assert.equal(lookups, 1);
+	assert.equal(store.jobs[0].attempts, 1);
+	assert.equal(store.jobs[0].next_attempt, new Date(now + 5000).toISOString());
 });
 
 test("retry limit records pre-deployment failures without claiming an upload was attempted", async () => {
