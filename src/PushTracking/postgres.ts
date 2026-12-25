@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import type { Push, PushDetails, PushStore, Stage } from "./store.js";
+import type { OpenRun, Push, PushDetails, PushStore, Stage } from "./store.js";
 
 // Each entry runs once, in order, inside a transaction. Never edit an applied migration; append a new one.
 const MIGRATIONS = [
@@ -56,6 +56,15 @@ const MIGRATIONS = [
 	`
 	update discord_push_tracking.stages set detail = (detail #>> '{}')::jsonb where jsonb_typeof(detail) = 'string';
 	update discord_push_tracking.pushes set commits = (commits #>> '{}')::jsonb where jsonb_typeof(commits) = 'string';
+	`,
+	// Uploads the Reposilite worker still has to deploy, and recent finished ones (see uploads.ts).
+	`
+	create table discord_push_tracking.uploads (
+		position integer generated always as identity primary key,
+		id text not null unique,
+		job jsonb not null,
+		accepted_at timestamptz not null default now()
+	);
 	`,
 ];
 
@@ -201,6 +210,15 @@ export class PostgresPushStore implements PushStore {
 			select kind, key, status, detail from discord_push_tracking.stages where push_id = ${pushId}
 			order by case kind when 'workflow' then 0 when 'artifact' then 1 else 2 end, created_at, key`;
 		return rows.map((row) => ({ kind: row.kind, key: row.key, status: row.status, detail: json(row.detail) ?? {} }));
+	}
+	async openRuns(days: number): Promise<OpenRun[]> {
+		const rows = await this.sql<OpenRun[]>`
+			select p.repo, (s.detail->>'run')::double precision as run from discord_push_tracking.stages s
+			join discord_push_tracking.pushes p on p.id = s.push_id
+			where s.kind = 'workflow' and s.status in ('queued', 'running') and s.detail->>'run' is not null
+				and p.created_at > now() - make_interval(days => ${days})
+			order by p.id, s.key`;
+		return [...rows];
 	}
 	async mark(id: number, patch: { superseded?: boolean; deployedVia?: number }): Promise<void> {
 		await this.sql`

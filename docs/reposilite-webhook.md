@@ -52,11 +52,17 @@ upload. Installed Paper JARs remain for Paper's update mechanism. Configure
 Paper's update folder as `.update`. This applies to automatic uploads and
 `/plugins update` alike. No server is restarted.
 
-Events are queued and deduplicated by ID in memory. Accepted events receive 202;
+Events are queued and deduplicated by ID in the table `discord_push_tracking.uploads`
+(see [push tracking](push-tracking.md#storage)), so pending work and progress survive a bot
+restart; an upload that was interrupted is repeated. Accepted events receive 202;
 duplicates receive 200. A reused ID with a different payload receives 409.
-Authentication failures receive 401, invalid payloads 400, and a full queue or
-missing token 503. The queue retains at most 10,000 events, evicting finished events
-when needed. A bot restart clears pending work, progress, and deduplication.
+Authentication failures receive 401, invalid payloads 400, and an unavailable queue or
+missing token 503. Finished events are pruned after 30 days. If the database is
+unavailable when the bot starts, the queue is kept in memory until the next restart, which
+clears it.
+
+Reposilite tries to deliver an event three times within a few seconds. An event sent while
+the bot is down for longer is lost; use `/plugins update` for that plugin.
 
 An accepted event starts the worker, which processes events in order until the queue is
 empty or the next event waits for a retry. A five-second interval picks up due retries.
@@ -67,7 +73,7 @@ Missing POMs or metadata and failed uploads are retried up to 12 processing atte
 with delays from five seconds to five minutes. A delayed earlier event blocks later
 events to prevent retries replacing a newer deployment. Targets are snapshotted on
 the first successful lookup. Successful servers are skipped during subsequent
-attempts in the same process. Manual and automatic deployments share temporary
+attempts. Manual and automatic deployments share temporary
 server locks.
 
 Best-effort notifications go to the dedicated [dev update thread](https://discord.com/channels/391355330241757205/1561330944395313255).
@@ -79,8 +85,7 @@ edits that message with retry progress, completion, or terminal failure instead 
 sending separate start and completion posts. Later versions get new messages.
 The bot reopens an archived thread and replaces a deleted message when possible;
 it needs access to the thread and permission to send messages there. Notification
-errors never prevent deployment. Message IDs are retained with the in-memory
-queue, so replaying an event after a bot restart can create another message.
+errors never prevent deployment. Message IDs are kept with the queued event.
 Terminal failures are logged. Use `/plugins update` to deploy manually after
 fixing a failed delivery, or publish a new artifact event.
 

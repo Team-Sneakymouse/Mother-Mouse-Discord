@@ -8,7 +8,6 @@ import {
 	DEV_UPDATE_THREAD,
 	DEV_SCOPE,
 	type EventStore,
-	MemoryEventStore,
 	RESOURCEBUILDER_PLUGINS,
 	RESOURCEBUILDER_SCOPE,
 	registerReposiliteRoute,
@@ -364,7 +363,7 @@ test("missing POM is retried later and unsupported deployment properties are ign
 	assert.equal(ignored.jobs[0].status, "ignored");
 });
 
-test("retries skip uploads and announcements for servers already completed in memory", async () => {
+test("retries skip uploads and announcements for servers already completed", async () => {
 	const store = memoryStore();
 	await store.accept(event);
 	const { service, calls, announcements } = fakeService();
@@ -548,7 +547,7 @@ test("retry limit records pre-deployment failures without claiming an upload was
 	assert.deepEqual(notifications, []);
 });
 
-test("HTTP receiver authenticates, validates, filters, and deduplicates in memory", async () => {
+test("HTTP receiver authenticates, validates, filters, and deduplicates", async () => {
 	const store = memoryStore();
 	let configuredToken: string | undefined = "secret";
 	const app = express();
@@ -597,15 +596,6 @@ test("HTTP receiver authenticates, validates, filters, and deduplicates in memor
 	} finally {
 		await new Promise<void>((resolve, reject) => http.close((error) => (error ? reject(error) : resolve())));
 	}
-});
-
-test("deduplication is in memory and a new store accepts an event again", async () => {
-	const first = new MemoryEventStore();
-	assert.equal(await first.accept(event), true);
-	assert.equal(await first.accept(event), false);
-	await assert.rejects(first.accept({ ...event, uploadedBy: "different" }), /different payload/);
-	const restarted = new MemoryEventStore();
-	assert.equal(await restarted.accept(event), true);
 });
 
 function fakeDiscord() {

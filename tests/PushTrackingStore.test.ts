@@ -4,6 +4,8 @@ import { SQL } from "bun";
 import { migrate, PostgresPushStore } from "../src/PushTracking/postgres.ts";
 import { MemoryPushStore, type PushStore } from "../src/PushTracking/store.ts";
 import { PushTracker } from "../src/PushTracking/tracker.ts";
+import { PostgresEventStore } from "../src/PushTracking/uploads.ts";
+import { type EventStore, MemoryEventStore, type UploadEvent } from "../src/ReposiliteWebhook.ts";
 
 // Set to a disposable database, e.g. postgres://postgres:test@127.0.0.1:15432/postgres. The schema is dropped first.
 const url = process.env.PUSH_TRACKING_TEST_DATABASE_URL;
@@ -90,7 +92,54 @@ async function contract(store: PushStore) {
 	assert.ok(!(await store.pendingRenders(10)).some((push) => push.id === second.id));
 	await store.rendered(placeholder.id, (await store.get(placeholder.id))!.version);
 	assert.equal(await store.get(9999), undefined);
+
+	const building = await store.upsertPush("Team-Sneakymouse/Building", sha(4));
+	await store.setStage(building.id, { kind: "workflow", key: "5", status: "success", detail: { run: 51832445061 } });
+	await store.setStage(building.id, { kind: "workflow", key: "6", status: "queued", detail: { run: 51832445062 } });
+	await store.setStage(building.id, { kind: "workflow", key: "7", status: "running", detail: { run: 51832445063 } });
+	await store.setStage(building.id, { kind: "artifact", key: "Building", status: "running", detail: { text: "Deploying" } });
+	assert.deepEqual(await store.openRuns(3), [
+		{ repo: "Team-Sneakymouse/Building", run: 51832445062 },
+		{ repo: "Team-Sneakymouse/Building", run: 51832445063 },
+	]);
 }
+
+const upload = (n: number): UploadEvent => ({
+	event: "artifact.uploaded",
+	schemaVersion: 1,
+	id: `d4fa61fb-1eb1-45e2-9c58-70d4af56643${n}`,
+	timestamp: "2026-10-12T10:00:00Z",
+	repository: "releases",
+	path: `io/github/team-sneakymouse/Example/1.${n}/Example-1.${n}.jar`,
+	uploadedBy: "alice",
+});
+
+/** `restarted` returns the store as the bot finds it after a restart. */
+async function uploadContract(store: EventStore, restarted: () => EventStore) {
+	assert.equal(await store.next(), undefined);
+	assert.equal(await store.accept(upload(1)), true);
+	assert.equal(await store.accept(upload(2)), true);
+	assert.equal(await store.accept(upload(1)), false);
+	await assert.rejects(store.accept({ ...upload(1), uploadedBy: "different" }), /different payload/);
+
+	const job = (await store.next())!;
+	assert.deepEqual(job.payload, upload(1));
+	assert.equal(job.targets, null);
+	assert.equal(job.source, undefined, "Not looked up yet");
+	const target = { identifier: "dev-one", name: "Dev one", scope: ["Dev Server"] };
+	await store.update(job.id, { targets: [target], source: null, notified: true });
+	await store.update(job.id, { completed: ["dev-one"], attempts: 1 });
+
+	const resumed = (await restarted().next())!;
+	assert.deepEqual(resumed, { ...job, targets: [target], source: null, notified: true, completed: ["dev-one"], attempts: 1 });
+	await store.update(job.id, { status: "completed" });
+	assert.equal((await store.next())?.id, upload(2).id, "Uploads are processed in acceptance order");
+}
+
+test("memory upload queue follows the queue contract", async () => {
+	const store = new MemoryEventStore();
+	await uploadContract(store, () => store);
+});
 
 test("memory store follows the store contract", async () => {
 	await contract(new MemoryPushStore());
@@ -113,7 +162,7 @@ test("PostgreSQL store follows the store contract and migrations are repeatable"
 		await migrate(sql);
 		await Promise.all([migrate(sql), migrate(sql)]);
 		const [{ versions }] = await sql<Array<{ versions: number }>>`select count(*)::integer as versions from discord_push_tracking.migrations`;
-		assert.equal(versions, 3);
+		assert.equal(versions, 4);
 		const store = new PostgresPushStore(sql);
 
 		// Changes notify listeners with the push ID; storing the message ID or render progress does not.
@@ -133,6 +182,19 @@ test("PostgreSQL store follows the store contract and migrations are repeatable"
 		await sql`delete from discord_push_tracking.pushes where id = ${watched.id}`;
 
 		await contract(store);
+		await sql`update discord_push_tracking.pushes set created_at = now() - interval '4 days' where repo = 'Team-Sneakymouse/Building'`;
+		assert.deepEqual(await store.openRuns(3), [], "Old runs are given up on");
+
+		const uploads = new PostgresEventStore(sql);
+		await uploadContract(uploads, () => new PostgresEventStore(sql));
+		await sql`update discord_push_tracking.uploads set accepted_at = now() - interval '40 days'`;
+		await uploads.prune(30);
+		const kept = await sql<Array<{ id: string }>>`select id from discord_push_tracking.uploads`;
+		assert.deepEqual(
+			kept.map((row) => row.id),
+			[upload(2).id],
+			"Only finished uploads are pruned",
+		);
 		// Values are stored as JSON, not JSON strings, so SQL and other readers can look inside them.
 		const types = await sql<Array<{ value: string }>>`
 			select 'commits:' || coalesce(jsonb_typeof(commits), 'null') as value from discord_push_tracking.pushes

@@ -24,6 +24,9 @@ export type Push = PushDetails & {
 	renderedVersion: number;
 };
 
+/** A workflow run that has not finished, as far as GitHub told the bot. */
+export type OpenRun = { repo: string; run: number };
+
 export interface PushStore {
 	/** Records a webhook delivery ID. Returns false if it was seen before. */
 	claimDelivery(id: string, source: string): Promise<boolean>;
@@ -37,6 +40,8 @@ export interface PushStore {
 	recent(repo: string, limit: number): Promise<Push[]>;
 	setStage(pushId: number, stage: Stage): Promise<void>;
 	stages(pushId: number): Promise<Stage[]>;
+	/** Unfinished workflow runs of pushes from the last `days` days, oldest push first. */
+	openRuns(days: number): Promise<OpenRun[]>;
 	mark(id: number, patch: { superseded?: boolean; deployedVia?: number }): Promise<void>;
 	/** Stores the Discord message without requesting another render. */
 	setMessage(id: number, messageId: string): Promise<void>;
@@ -116,6 +121,13 @@ export class MemoryPushStore implements PushStore {
 		// Stable display order: CI, then deployments, then containers, each in creation order.
 		const order: Record<string, number> = { workflow: 0, artifact: 1, container: 2 };
 		return structuredClone(this.stageMap.get(pushId) ?? []).sort((a, b) => order[a.kind] - order[b.kind]);
+	}
+	async openRuns(_days?: number): Promise<OpenRun[]> {
+		return this.pushes.flatMap((push) =>
+			(this.stageMap.get(push.id) ?? [])
+				.filter((stage) => stage.kind === "workflow" && (stage.status === "queued" || stage.status === "running") && stage.detail.run)
+				.map((stage) => ({ repo: push.repo, run: Number(stage.detail.run) })),
+		);
 	}
 	async mark(id: number, patch: { superseded?: boolean; deployedVia?: number }): Promise<void> {
 		const push = this.pushes.find((item) => item.id === id)!;

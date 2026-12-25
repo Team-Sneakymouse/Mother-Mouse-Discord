@@ -389,6 +389,39 @@ test("late workflow events never replace a newer run, attempt or phase", async (
 	assert.equal((await stage()).status, "running");
 });
 
+test("a run that finished while the bot was down is recorded from the Actions API", async () => {
+	const { store, discord } = setup();
+	const runs = new Map<number, unknown>();
+	const asked: number[] = [];
+	const tracker = new PushTracker(store, discord.sink, undefined, undefined, async (repo, run) => {
+		assert.equal(repo, REPO);
+		asked.push(run);
+		if (!runs.has(run)) throw new Error("Request failed with status code 404");
+		return runs.get(run);
+	});
+	// The Actions API returns the run itself, without the event's `action` or the repository's default branch.
+	const apiRun = (...args: Parameters<typeof runEvent>) => runEvent(...args).workflow_run;
+	await tracker.push(pushEvent(sha(1), sha(0)));
+	await tracker.workflowRun(runEvent(sha(1), "queued", null, { id: 76, workflow_id: 4, name: "Deleted" }));
+	await tracker.workflowRun(runEvent(sha(1), "in_progress"));
+	await tracker.workflowRun(runEvent(sha(1), "in_progress", null, { id: 78, workflow_id: 6, name: "Slow" }));
+	runs.set(77, apiRun(sha(1), "completed", "success"));
+	runs.set(78, apiRun(sha(1), "in_progress", null, { id: 78, workflow_id: 6, name: "Slow" }));
+	await tracker.flush();
+
+	await tracker.recoverRuns();
+	assert.deepEqual(asked, [76, 77, 78], "A run that can't be read does not hold up the others");
+	await tracker.flush();
+	assert.match(discord.messages.get("m1")!, /✅ CI · \[Build and publish\].* — success/);
+	assert.match(discord.messages.get("m1")!, /🔄 CI · \[Slow\].* — running/);
+
+	asked.length = 0;
+	const { version } = (await store.recent(REPO, 1))[0];
+	await tracker.recoverRuns();
+	assert.deepEqual(asked, [76, 78], "Finished runs are not asked about again");
+	assert.equal((await store.recent(REPO, 1))[0].version, version, "Runs still going change nothing");
+});
+
 test("push details arriving after the deployment still include earlier pushes", async () => {
 	const { tracker, store } = setup();
 	await tracker.push(pushEvent(sha(1), sha(0)));

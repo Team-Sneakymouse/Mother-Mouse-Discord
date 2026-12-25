@@ -29,21 +29,25 @@ const pushSchema = z.object({
 	repository: z.object({ full_name: repoName, default_branch: z.string() }),
 });
 
+/** A workflow run, alike in `workflow_run` events and in the Actions API. */
+const runSchema = z.object({
+	id: z.number(),
+	workflow_id: z.number(),
+	name: z.string().nullish(),
+	path: z.string().nullish(),
+	head_sha: sha,
+	head_branch: z.string().nullish(),
+	event: z.string(),
+	status: z.string().nullish(),
+	conclusion: z.string().nullish(),
+	html_url: z.string().url().optional(),
+	run_attempt: z.number().optional(),
+});
+type Run = z.infer<typeof runSchema>;
+
 const workflowSchema = z.object({
 	action: z.string(),
-	workflow_run: z.object({
-		id: z.number(),
-		workflow_id: z.number(),
-		name: z.string().nullish(),
-		path: z.string().nullish(),
-		head_sha: sha,
-		head_branch: z.string().nullish(),
-		event: z.string(),
-		status: z.string().nullish(),
-		conclusion: z.string().nullish(),
-		html_url: z.string().url().optional(),
-		run_attempt: z.number().optional(),
-	}),
+	workflow_run: runSchema,
 	repository: z.object({ full_name: repoName, default_branch: z.string() }),
 });
 
@@ -70,6 +74,10 @@ export type ArtifactUpdate = { id: string; status: StageStatus; text: string };
 export type RunJob = { name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] };
 /** Lists the jobs of one workflow run attempt. */
 export type RunJobs = (repo: string, run: number, attempt: number) => Promise<RunJob[]>;
+/** Fetches a workflow run in its latest attempt, as GitHub's Actions API returns it. */
+export type RunLookup = (repo: string, run: number) => Promise<unknown>;
+/** GitHub ends every run long before this; an older open one was deleted or can't be read. */
+const OPEN_RUN_DAYS = 3;
 
 /**
  * Workflows skip a docs-only push in one of two ways, and GitHub reports both runs as a success.
@@ -96,7 +104,7 @@ export interface MessageSink {
 	link(id: string): string;
 }
 
-function workflowStatus(run: z.infer<typeof workflowSchema>["workflow_run"]): StageStatus {
+function workflowStatus(run: Run): StageStatus {
 	if (run.status !== "completed") return run.status === "in_progress" ? "running" : "queued";
 	if (run.conclusion === "success") return "success";
 	if (run.conclusion === "skipped" || run.conclusion === "neutral") return "skipped";
@@ -123,6 +131,7 @@ const deployed = (stages: Stage[]) => stages.some((stage) => stage.kind !== "wor
 
 export class PushTracker {
 	private flushing = false;
+	private recovering = false;
 	private retryAt = new Map<number, { at: number; failures: number }>();
 
 	constructor(
@@ -130,6 +139,7 @@ export class PushTracker {
 		private sink: MessageSink,
 		private now: () => number = Date.now,
 		private jobs?: RunJobs,
+		private lookup?: RunLookup,
 	) {}
 
 	/** GitHub `push` event. */
@@ -166,7 +176,32 @@ export class PushTracker {
 		const event = workflowSchema.parse(payload);
 		const run = event.workflow_run;
 		if (run.event !== "push" || run.head_branch !== event.repository.default_branch) return;
-		const push = await this.store.upsertPush(event.repository.full_name, run.head_sha.toLowerCase());
+		await this.recordRun(event.repository.full_name, run);
+	}
+
+	/**
+	 * Asks GitHub about every run still open here and records those that finished. GitHub sends each event once, so
+	 * one sent while the bot restarts is lost.
+	 */
+	async recoverRuns(): Promise<void> {
+		if (!this.lookup || this.recovering) return;
+		this.recovering = true;
+		try {
+			for (const { repo, run: id } of await this.store.openRuns(OPEN_RUN_DAYS)) {
+				try {
+					const run = runSchema.parse(await this.lookup(repo, id));
+					if (run.status === "completed") await this.recordRun(repo, run);
+				} catch (error) {
+					console.error(`PushTracking: could not look up ${repo} run ${id}: ${(error as Error)?.message ?? error}`);
+				}
+			}
+		} finally {
+			this.recovering = false;
+		}
+	}
+
+	private async recordRun(repo: string, run: Run): Promise<void> {
+		const push = await this.store.upsertPush(repo, run.head_sha.toLowerCase());
 		const key = String(run.workflow_id);
 		let status = workflowStatus(run);
 		const attempt = run.run_attempt ?? 1;
@@ -174,7 +209,7 @@ export class PushTracker {
 		const current = (await this.store.stages(push.id)).find((stage) => stage.kind === "workflow" && stage.key === key);
 		if (current && compareProgress([run.id, attempt, PHASE[status]], progressOf(current)) < 0) return;
 		let reason: string | undefined;
-		if (status === "success" && (await this.skippedAsDocsOnly(event.repository.full_name, run.id, attempt))) {
+		if (status === "success" && (await this.skippedAsDocsOnly(repo, run.id, attempt))) {
 			status = "skipped";
 			reason = "docs-only";
 		}

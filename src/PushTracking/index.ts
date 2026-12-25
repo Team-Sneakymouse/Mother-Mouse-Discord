@@ -3,14 +3,17 @@ import { type Client, ContainerBuilder, MessageFlags, SeparatorBuilder, Separato
 import type { Express } from "express";
 import { z } from "zod";
 import { createGithubApi } from "../GithubPrStatus.js";
-import { DEV_UPDATE_THREAD } from "../ReposiliteWebhook.js";
+import { DEV_UPDATE_THREAD, type EventStore } from "../ReposiliteWebhook.js";
 import type { ArtifactSource } from "../utils/PluginDeployment.js";
 import { migrate, PostgresPushStore } from "./postgres.js";
 import type { PushMessage } from "./render.js";
 import { registerPushTrackingRoutes, type WebhookAlerts } from "./routes.js";
-import { type ArtifactUpdate, type MessageSink, PushTracker, type RunJobs } from "./tracker.js";
+import { type ArtifactUpdate, type MessageSink, PushTracker, type RunJobs, type RunLookup } from "./tracker.js";
+import { PostgresEventStore } from "./uploads.js";
 
 const RAWBTV = "391355330241757205";
+/** How often runs that still look unfinished are checked with GitHub. */
+const RECOVER_MS = 2 * 60_000;
 /** Watchtower cannot report this bot's own update (it is restarting), so the bot reports it on startup. */
 export const SELF = { repo: "Team-Sneakymouse/Mother-Mouse-Discord", container: "mother-mouse-discord" };
 
@@ -53,7 +56,14 @@ export function githubRunJobs(token: string): RunJobs {
 	};
 }
 
+export function githubRun(token: string): RunLookup {
+	const api = createGithubApi(token);
+	return async (repo, run) => (await api.get(`/repos/${repo}/actions/runs/${run}`)).data;
+}
+
 export type PushTracking = {
+	/** The stored upload queue. Resolves undefined when the database is unavailable. */
+	uploads: Promise<EventStore | undefined>;
 	/** Hook for the Reposilite worker. Resolves false when tracking is unavailable or no push matches. */
 	artifact(source: ArtifactSource, update: ArtifactUpdate): Promise<boolean>;
 	stop(): Promise<void>;
@@ -62,7 +72,7 @@ export type PushTracking = {
 /** Must be called before the global JSON body parser is installed. */
 export default function PushTracking(client: Client, server: Express, alerts: WebhookAlerts = {}): PushTracking {
 	let sql: SQL | undefined;
-	let timer: ReturnType<typeof setInterval> | undefined;
+	const timers: ReturnType<typeof setInterval>[] = [];
 	const feature = (async () => {
 		if (!process.env.PGHOST) {
 			console.log("PushTracking: disabled until PGHOST, PGUSER, PGPASSWORD and PGDATABASE are configured");
@@ -73,9 +83,12 @@ export default function PushTracking(client: Client, server: Express, alerts: We
 			await migrate(sql);
 			const store = new PostgresPushStore(sql);
 			await store.pruneDeliveries(30);
+			const uploads = new PostgresEventStore(sql);
+			await uploads.prune(30);
 			const token = process.env.GITHUB_TOKEN?.trim();
-			if (!token) console.log("PushTracking: docs-only runs show as success until GITHUB_TOKEN is configured");
-			return { store, tracker: new PushTracker(store, threadSink(client), Date.now, token ? githubRunJobs(token) : undefined) };
+			if (!token) console.log("PushTracking: docs-only runs show as success and missed run events are not recovered until GITHUB_TOKEN is configured");
+			const tracker = new PushTracker(store, threadSink(client), Date.now, token ? githubRunJobs(token) : undefined, token ? githubRun(token) : undefined);
+			return { store, uploads, tracker };
 		} catch (error) {
 			console.error(`PushTracking: database setup failed; tracking is disabled: ${(error as Error)?.message ?? error}`);
 			return undefined;
@@ -97,20 +110,23 @@ export default function PushTracking(client: Client, server: Express, alerts: We
 			}
 		}
 		const tick = () => void ready.tracker.flush().catch(() => console.error("PushTracking: message rendering failed; will retry"));
-		timer = setInterval(tick, 1000);
-		timer.unref();
+		const recover = () => void ready.tracker.recoverRuns().catch(() => console.error("PushTracking: could not list open runs; will retry"));
+		timers.push(setInterval(tick, 1000), setInterval(recover, RECOVER_MS));
+		for (const timer of timers) timer.unref();
 		tick();
+		recover();
 	};
 	if (client.isReady()) void start();
 	else client.once("clientReady", () => void start());
 
 	return {
+		uploads: feature.then((ready) => ready?.uploads),
 		async artifact(source, update) {
 			const ready = await feature;
 			return ready ? ready.tracker.artifact(source, update) : false;
 		},
 		async stop() {
-			if (timer) clearInterval(timer);
+			for (const timer of timers) clearInterval(timer);
 			await sql?.close({ timeout: 5 });
 		},
 	};

@@ -97,8 +97,12 @@ a one-line "Updated container" message. If the database is unavailable, the
 Reposilite worker also falls back to its own message; tracking never blocks a
 deployment.
 
-Missed deliveries are not recovered automatically. GitHub can redeliver them by
-hand (webhook settings → Recent Deliveries). Deliveries are deduplicated by
+GitHub sends each delivery once, so one sent while the bot restarts is missed. At
+startup and every two minutes the bot looks up every workflow run it still shows as
+queued or running (Actions API, `GITHUB_TOKEN`; pushes of the last three days) and
+records those that finished. Other missed deliveries, such as a push or the start of a
+run, are not recovered automatically. GitHub can redeliver them by hand (webhook
+settings → Recent Deliveries). Deliveries are deduplicated by
 `X-GitHub-Delivery` for 30 days. A delivery that fails to process is released, so a
 redelivery is accepted.
 
@@ -185,6 +189,9 @@ disabled.
   written before November 2026), `url`, `run`, `attempt` and, for docs-only runs,
   `reason`. Readers that pick out a workflow should prefer `path`: it survives a
   rename of the display name.
+- `uploads`: the queue of Reposilite uploads to deploy to the dev servers
+  ([reposilite-webhook.md](reposilite-webhook.md)), one JSON `job` per event. Finished
+  ones are pruned after 30 days.
 
 Every insert into `pushes` and every change of its `version` (which every stage
 update also bumps) sends `NOTIFY discord_push_tracking` with the push ID as payload
@@ -202,7 +209,7 @@ failures are logged and also disable it.
 | `PGHOST`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` | Database (already in `/MotherMouse`) |
 | `GITHUB_WEBHOOK_SECRET` | GitHub webhook secret |
 | `WATCHTOWER_WEBHOOK_TOKEN` | Bearer token in Watchtower's notification URL |
-| `GITHUB_TOKEN` | Lists a run's jobs for [docs-only runs](#docs-only-runs); needs **Actions: Read** ([github-pr-status.md](github-pr-status.md#configuration-and-permissions)). Without it they show as success |
+| `GITHUB_TOKEN` | Lists a run's jobs for [docs-only runs](#docs-only-runs) and looks up runs whose end was missed; needs **Actions: Read** ([github-pr-status.md](github-pr-status.md#configuration-and-permissions)). Without it docs-only runs show as success and missed ends are not recovered |
 | `GIT_SHA` | Set by CI at build time; nothing to configure |
 
 The bot posts in the same thread as before, with the same permissions.

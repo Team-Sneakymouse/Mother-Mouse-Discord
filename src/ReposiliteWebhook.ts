@@ -78,6 +78,27 @@ export function uploadedArtifact(event: UploadEvent): { id: string; version: str
 	return { id, version };
 }
 
+export function newJob(event: UploadEvent): WebhookJob {
+	return {
+		id: event.id,
+		payload: structuredClone(event),
+		status: "pending",
+		attempts: 0,
+		next_attempt: new Date().toISOString(),
+		targets: null,
+		completed: [],
+		notified: false,
+		last_error: "",
+	};
+}
+
+/** Throws when `event` repeats the ID of `existing` with other contents. */
+export function rejectReusedId(existing: WebhookJob, event: UploadEvent): void {
+	if (Object.keys(event).some((key) => existing.payload[key as keyof UploadEvent] !== event[key as keyof UploadEvent]))
+		throw new Error("Event ID was reused with a different payload");
+}
+
+/** Used only without a database: a restart clears it. */
 export class MemoryEventStore implements EventStore {
 	private records = new Map<string, WebhookJob>();
 	get jobs(): WebhookJob[] {
@@ -86,8 +107,7 @@ export class MemoryEventStore implements EventStore {
 	async accept(event: UploadEvent): Promise<boolean> {
 		const existing = this.records.get(event.id);
 		if (existing) {
-			if (Object.keys(event).some((key) => existing.payload[key as keyof UploadEvent] !== event[key as keyof UploadEvent]))
-				throw new Error("Event ID was reused with a different payload");
+			rejectReusedId(existing, event);
 			return false;
 		}
 		if (this.records.size >= 10_000) {
@@ -95,17 +115,7 @@ export class MemoryEventStore implements EventStore {
 			if (!finished) throw new Error("Webhook queue is full");
 			this.records.delete(finished.id);
 		}
-		this.records.set(event.id, {
-			id: event.id,
-			payload: structuredClone(event),
-			status: "pending",
-			attempts: 0,
-			next_attempt: new Date().toISOString(),
-			targets: null,
-			completed: [],
-			notified: false,
-			last_error: "",
-		});
+		this.records.set(event.id, newJob(event));
 		return true;
 	}
 	async next(): Promise<WebhookJob | undefined> {
@@ -353,8 +363,17 @@ export function registerReposiliteRoute(
 	});
 }
 
-export default function ReposiliteWebhook(client: Client, server: Express, tracker?: DeploymentTracker): void {
-	const store = new MemoryEventStore();
+/** Lets the route register right away while the database is still being set up. */
+function whenReady(store: Promise<EventStore>): EventStore {
+	return {
+		accept: async (event) => (await store).accept(event),
+		next: async () => (await store).next(),
+		update: async (id, patch) => (await store).update(id, patch),
+	};
+}
+
+export default function ReposiliteWebhook(client: Client, server: Express, tracker?: DeploymentTracker & { uploads: Promise<EventStore | undefined> }): void {
+	const store = whenReady(Promise.resolve(tracker?.uploads).then((uploads) => uploads ?? new MemoryEventStore()));
 	const worker = new ReposiliteWorker(
 		store,
 		() => {
@@ -370,6 +389,8 @@ export default function ReposiliteWebhook(client: Client, server: Express, track
 		process.env.GITHUB_TOKEN?.trim() ? githubCommitSubject(process.env.GITHUB_TOKEN.trim()) : undefined,
 	);
 	const tick = () => {
+		// Uploads left over from before a restart wait until their messages can be sent.
+		if (!client.isReady()) return;
 		void worker.tick().catch(() => console.error("Reposilite: queue processing failed; will retry"));
 	};
 	registerReposiliteRoute(server, store, undefined, tick);
@@ -377,7 +398,6 @@ export default function ReposiliteWebhook(client: Client, server: Express, track
 		console.log("Reposilite: webhook disabled until REPOSILITE_WEBHOOK_TOKEN is configured");
 		return;
 	}
-	// New events start the worker themselves; the interval picks up retries.
+	// New events start the worker themselves; the interval picks up retries and what a restart interrupted.
 	setInterval(tick, 5000).unref();
-	tick();
 }
