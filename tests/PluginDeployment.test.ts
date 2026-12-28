@@ -677,6 +677,9 @@ test("a first install beside a hand-named jar of the same plugin counts both jar
 	await assert.rejects(panel(leftover, example).service().deploy("server", "Example"), LoadLoopError);
 	const harmless = { ...files, "/plugins/hand-named.jar": paperJar("Example"), "/plugins/.update/Example-1.0.jar": paperJar("Example", ["Bar"]) };
 	assert.equal((await panel(harmless, example).service().deploy("server", "Example")).firstInstall, true);
+	// A staged copy with a name of its own stays, and replaces the new install at the next start.
+	const replaced = { "/plugins/Bar.jar": paperJar("Bar", ["Example"]), "/plugins/.update/mine.jar": paperJar("Example", ["Bar"]) };
+	await assert.rejects(panel(replaced, paperJar("Example")).service().deploy("server", "Example"), LoadLoopError);
 });
 
 test("a server that already has a loop still takes the jar that repairs it", async () => {

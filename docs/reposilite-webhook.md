@@ -70,8 +70,9 @@ A refusal names the loop, the link that closes it and the usual fix, for example
 > `load: OMIT` with `join-classpath: true` there. Push the fix, or run `/plugins update` once another
 > plugin's fix is delivered.
 
-A refused event ends with the status `refused`. It is not retried, so the push that repairs it is
-not held up. Other servers still get the JAR.
+A refused event ends with the status `refused` and is not retried, so the push that repairs it is
+not held up. Other servers still get the JAR. Only when an upload to another server failed is the
+event retried, and then the refusing server is checked again: it takes the JAR if the loop is gone.
 
 The bot reads only the descriptor out of each JAR on the server, with range requests, and remembers it
 in `share/plugin-descriptors.json`, so a delivery only reads JARs that are new. The first delivery to

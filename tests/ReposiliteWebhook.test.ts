@@ -400,6 +400,31 @@ test("a jar refused for a load-order loop is reported once, not retried, and doe
 	);
 });
 
+test("unread jars of a server that is done are still named after a retry, also beside a refusal", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service } = fakeService();
+	let attempt = 0;
+	service.deploy = async (server, id) => {
+		if (server === "dev-one") return { id, version: "1.0", unread: ["odd.jar"] };
+		throw ++attempt === 1 ? new Error("Upload failed") : new LoadLoopError("it closes a loop.");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	await worker.tick();
+	store.jobs[0].next_attempt = new Date(now).toISOString();
+	await worker.tick();
+	assert.equal(store.jobs[0].status, "refused");
+	assert.match(notifications.at(-1)!, /It was uploaded to Dev one\. Load order not checked against 1 unreadable JAR\(s\): `odd\.jar`\. Push the fix/);
+});
+
 test("a refusal on one server is still told when another server's upload fails for good", async () => {
 	const store = memoryStore();
 	await store.accept(event);

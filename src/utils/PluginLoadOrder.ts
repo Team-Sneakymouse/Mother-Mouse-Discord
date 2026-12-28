@@ -114,20 +114,19 @@ export function nextStart(installed: PluginDescriptor[], staged: PluginDescripto
 }
 
 /**
- * The loop that `jar` closes at the next start. It replaces the plugin of its name, or with `beside` loads next to a jar
- * that holds one, as Paper then does. Loops that are there without it don't count, so they block neither other jars nor the
- * one that repairs them.
+ * The loop that `jar` closes: one among the plugins of the next start with it (`after`) that isn't there without it
+ * (`before`). Loops that are there already block neither other jars nor the one that repairs them.
  */
-export function closedLoop(current: PluginDescriptor[], jar: PluginDescriptor, beside = false): LoadLoop | undefined {
+export function closedLoop(before: PluginDescriptor[], after: PluginDescriptor[], jar: PluginDescriptor): LoadLoop | undefined {
 	const key = (link: OrderLink) => `${link.from}\n${link.to}`;
-	const before = new Set(orderLinks(current).map(key));
-	const after = orderLinks([...current.filter((plugin) => beside || plugin.name !== jar.name), jar]);
-	const real = new Set([...current.map((plugin) => plugin.name), jar.name]);
+	const known = new Set(orderLinks(before).map(key));
+	const links = orderLinks(after);
+	const real = new Set(after.map((plugin) => plugin.name));
 	let found: LoadLoop | undefined;
 	let cost = Infinity;
-	for (const closing of after) {
-		if (before.has(key(closing))) continue;
-		const back = path(after, closing.to, closing.from);
+	for (const closing of links) {
+		if (known.has(key(closing))) continue;
+		const back = path(links, closing.to, closing.from);
 		if (!back) continue;
 		// Start at the plugin that waits; names that are only provided are steps of their provider.
 		const plugins = [closing.from, ...back.slice(0, -1)].filter((name) => real.has(name));

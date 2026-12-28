@@ -171,13 +171,14 @@ export class PluginDeployment {
 
 	private async get(url: string, init: RequestInit = {}): Promise<Response> {
 		for (let waited = 0; ; ) {
-			const response = await this.request(url, { ...init, signal: AbortSignal.timeout(120_000) });
+			const response = await this.request(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(init.signal ? [init.signal] : [])]) });
 			if (response.ok) return response;
 			// The panel allows 256 requests a minute; reading every jar of a server for the first time takes more.
 			const wait = Math.min(60, Math.max(1, Number(response.headers.get("Retry-After")) || 10)) * 1000;
 			if (response.status !== 429 || waited + wait > RATE_LIMIT_WAIT) throw new Error(`Request failed (HTTP ${response.status})`, { cause: response.status });
 			waited += wait;
 			await this.sleep(wait);
+			init.signal?.throwIfAborted();
 		}
 	}
 
@@ -187,9 +188,10 @@ export class PluginDeployment {
 		return this.get(url, this.mavenAuthorization ? { headers: { Authorization: this.mavenAuthorization } } : {});
 	}
 
-	private async api<T>(path: string, body?: unknown, api: "client" | "application" = "client"): Promise<T> {
+	private async api<T>(path: string, body?: unknown, api: "client" | "application" = "client", signal?: AbortSignal): Promise<T> {
 		const response = await this.get(`${this.host}/${api}${path}`, {
 			method: body === undefined ? "GET" : "POST",
+			signal,
 			headers: {
 				Authorization: `Bearer ${api === "application" ? this.applicationKey : this.clientKey}`,
 				Accept: "application/json",
@@ -286,17 +288,20 @@ export class PluginDeployment {
 	}
 
 	/** The descriptor of a jar on the server, reading only the parts of the file that hold it. */
-	private async remoteDescriptor(server: string, directory: string, file: RemoteFile): Promise<PluginDescriptor | null> {
+	private async remoteDescriptor(server: string, directory: string, file: RemoteFile, signal: AbortSignal): Promise<PluginDescriptor | null> {
 		const known = this.descriptors.get(file);
 		if (known !== undefined) return known;
 		const signed = await this.api<{ attributes: { url: string } }>(
 			`/servers/${encodeURIComponent(server)}/files/download?file=${encodeURIComponent(`${directory}/${file.name}`)}`,
+			undefined,
+			"client",
+			signal,
 		);
 		if (new URL(signed.attributes.url).protocol !== "https:") throw new Error("Download URL must use HTTPS");
 		let whole: Uint8Array | undefined;
 		const read: ReadRange = async (start, end) => {
 			if (!whole) {
-				const response = await this.get(signed.attributes.url, { headers: { Range: `bytes=${start}-${end - 1}` } });
+				const response = await this.get(signed.attributes.url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal });
 				const bytes = new Uint8Array(await response.arrayBuffer());
 				if (response.status === 206) return bytes;
 				// The node ignored the range and sent the file.
@@ -317,7 +322,7 @@ export class PluginDeployment {
 		server: string,
 		installed: RemoteFile[],
 		staged: RemoteFile[],
-		jar: { name: string; bytes: Uint8Array; firstInstall: boolean },
+		jar: { name: string; bytes: Uint8Array; firstInstall: boolean; deletes: string[] },
 	): Promise<string[]> {
 		let plugin: PluginDescriptor | null;
 		try {
@@ -332,7 +337,7 @@ export class PluginDeployment {
 		const expired = new Promise<never>((_, reject) => limit.addEventListener("abort", () => reject(limit.reason), { once: true }));
 		expired.catch(() => {});
 		const read = (directory: string, file: RemoteFile) =>
-			limit.aborted && this.descriptors.get(file) === undefined ? expired : Promise.race([this.remoteDescriptor(server, directory, file), expired]);
+			limit.aborted && this.descriptors.get(file) === undefined ? expired : Promise.race([this.remoteDescriptor(server, directory, file, limit), expired]);
 		const readAll = async (directory: string, files: RemoteFile[]): Promise<PluginDescriptor[]> => {
 			const jars = files.filter((file) => file.is_file && file.name.endsWith(".jar"));
 			const found: (PluginDescriptor | null)[] = [];
@@ -347,9 +352,19 @@ export class PluginDeployment {
 			}
 			return found.filter((descriptor) => descriptor !== null);
 		};
-		const current = nextStart(await readAll("/plugins", installed), await readAll(UPDATE_FOLDER, staged));
+		const plugins = await readAll("/plugins", installed);
+		const deleted = (file: RemoteFile) => jar.deletes.includes(file.name);
+		const remaining = await readAll(
+			UPDATE_FOLDER,
+			staged.filter((file) => !deleted(file)),
+		);
+		const updates = [...remaining, ...(await readAll(UPDATE_FOLDER, staged.filter(deleted)))];
 		this.descriptors.save();
-		const loop = closedLoop(current, plugin, jar.firstInstall);
+		const before = nextStart(plugins, updates);
+		// A first install loads beside whatever is there, and may itself be replaced by a staged jar of its plugin. An update
+		// replaces the installed plugin, also when that one couldn't be read.
+		const after = jar.firstInstall ? nextStart([...plugins, plugin], remaining) : [...before.filter((other) => other.name !== plugin.name), plugin];
+		const loop = closedLoop(before, after, plugin);
 		if (loop) throw new LoadLoopError(explainLoop(loop));
 		return unread;
 	}
@@ -437,8 +452,7 @@ export class PluginDeployment {
 				// Leftover staged copies would replace the new install on the next restart. They are deleted below.
 				staleStaged = publishedFiles(staged, artifact);
 			}
-			const waiting = staged.filter((file) => !staleStaged.includes(file.name));
-			unread = await this.checkLoadOrder(server, installed, waiting, { name: artifact.filename, bytes, firstInstall });
+			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes, firstInstall, deletes: staleStaged });
 		}
 		await this.ensureDirectory(server, directory);
 		const signed = await this.api<{ attributes: { url: string } }>(`/servers/${encodeURIComponent(server)}/files/upload`);

@@ -2,6 +2,8 @@ import { inflateRawSync } from "node:zlib";
 
 /** The end-of-central-directory record is 22 bytes plus a comment of up to 65,535 bytes. */
 const END_MAX = 22 + 0xffff;
+/** Far more than any plugin descriptor; a larger entry throws. */
+const MAX_TEXT = 1024 * 1024;
 type Entry = { name: string; method: number; compressed: number; offset: number };
 
 /** Finds the end record in the zip's last bytes. */
@@ -67,7 +69,7 @@ export async function zipText(read: ReadRange, size: number, names: string[]): P
 	const data = await part(start, start + entry.compressed);
 	if (data.length !== entry.compressed) throw new Error("Corrupt zip entry");
 	if (entry.method !== 0 && entry.method !== 8) throw new Error("Unsupported zip compression");
-	return { name: entry.name, text: new TextDecoder().decode(entry.method === 8 ? inflateRawSync(data) : data) };
+	return { name: entry.name, text: new TextDecoder().decode(entry.method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_TEXT }) : data) };
 }
 
 /** SneakyDB migration scripts in a plugin jar (`db/migrations/V<number>__<name>.sql`). */

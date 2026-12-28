@@ -53,6 +53,8 @@ export type WebhookJob = {
 	last_error: string;
 	/** Which servers refused the jar for a load-order loop at the last attempt, and why. */
 	refused?: string;
+	/** Jars that could not be read for the load-order check on the completed servers. */
+	unread?: string[];
 	message_id?: string;
 	/** GitHub origin of the uploaded artifact; null when its POM has none. Undefined until resolved. */
 	source?: ArtifactSource | null;
@@ -256,7 +258,7 @@ export class ReposiliteWorker {
 		const failures: string[] = [];
 		/** Servers that refuse the jar, by reason. Not retried: a waiting job would hold back the push that repairs it. */
 		const refused = new Map<string, string[]>();
-		const unread = new Set<string>();
+		const unread = new Set<string>(job.unread);
 		for (const server of job.targets) {
 			if (job.completed.includes(server.identifier)) continue;
 			const release = acquireDeploymentLock(server.identifier);
@@ -283,7 +285,7 @@ export class ReposiliteWorker {
 					console.error(`Reposilite: update announcement failed for ${server.name}; deployment processing continues`);
 				}
 				job.completed.push(server.identifier);
-				await this.store.update(job.id, { completed: job.completed });
+				await this.store.update(job.id, { completed: job.completed, unread: [...unread] });
 			} finally {
 				release();
 			}
@@ -300,7 +302,7 @@ export class ReposiliteWorker {
 			await this.report(
 				job,
 				"failure",
-				`**${uploaded.id}** \`${uploaded.version}\` ${reasons}${delivered.length ? ` It was uploaded to ${delivered.join(", ")}.` : ""} Push the fix, or run \`/plugins update\` once another plugin's fix is delivered.`,
+				`**${uploaded.id}** \`${uploaded.version}\` ${reasons}${delivered.length ? ` It was uploaded to ${delivered.join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}` : ""} Push the fix, or run \`/plugins update\` once another plugin's fix is delivered.`,
 			);
 			return;
 		}
