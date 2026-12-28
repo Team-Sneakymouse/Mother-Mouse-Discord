@@ -10,7 +10,7 @@ import {
 	SlashCommandBuilder,
 } from "discord.js";
 import { managedServersFromEnv } from "./utils/LomRelease.js";
-import { compatible, mavenOptions, PluginDeployment, type Server, unreadNote } from "./utils/PluginDeployment.js";
+import { compatible, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
 import { storedDescriptors } from "./utils/PluginDescriptors.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
 import { parseRoute, pending, PREFIX, readState, renderState, selectArtifacts, type UpdateState } from "./utils/PluginUpdateMessage.js";
@@ -196,8 +196,8 @@ export class PluginUpdatesController {
 			for (const { id, version } of pending(state)) {
 				await message.edit(renderState(state, [], [], `Uploading **${id}** (${state.completed.length}/${state.selected.length} completed)…`));
 				try {
-					const { unread } = await service.deploy(server, id, { version });
-					if (unread.length) await this.error(interaction, new Error(`${id} was uploaded.${unreadNote(unread, `${id}-${version}.jar`)}`));
+					const { unchecked } = await service.deploy(server, id, { version });
+					if (unchecked) await this.tell(interaction, `${id} was uploaded. ${unchecked}`);
 				} catch (error) {
 					await this.error(interaction, new Error(`${id}: ${error instanceof Error ? error.message : "Unexpected error"}`));
 					continue;
@@ -220,13 +220,18 @@ export class PluginUpdatesController {
 	}
 
 	private async error(interaction: ChatInputCommandInteraction | MessageComponentInteraction, error: unknown): Promise<void> {
-		const reply = { content: error instanceof Error ? error.message : "Unexpected deployment error", flags: MessageFlags.Ephemeral as const };
+		await this.tell(interaction, error instanceof Error ? error.message : "Unexpected deployment error");
+	}
+
+	/** Privately tells the user who clicked. */
+	private async tell(interaction: ChatInputCommandInteraction | MessageComponentInteraction, content: string): Promise<void> {
+		const reply = { content, flags: MessageFlags.Ephemeral as const };
 		try {
 			if (interaction.deferred || interaction.replied) await interaction.followUp(reply);
 			else await interaction.reply(reply);
 		} catch {
 			// Long deployments may outlive the click's token. Their public progress and retry controls use the bot token.
-			console.error(`PluginUpdates: private error response could not be sent: ${reply.content}`);
+			console.error(`PluginUpdates: private response could not be sent: ${reply.content}`);
 		}
 	}
 }

@@ -362,6 +362,65 @@
 			"loop": ["Alpha", "Beta"]
 		},
 		{
+			"name": "provides may be one name without a list",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    OldName:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"provides: OldName",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE"
+					]
+				}
+			],
+			"links": ["Alpha > OldName", "Beta > Alpha", "OldName > Beta"],
+			"loop": ["Alpha", "Beta"]
+		},
+		{
+			"name": "no is false too for join-classpath",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "softdepend: [Beta]"]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: no"
+					]
+				}
+			],
+			"links": ["Alpha > Beta", "Beta > Alpha"],
+			"loop": ["Alpha", "Beta"]
+		},
+		{
 			"name": "a plugin that really has a provided name waits for the provider",
 			"plugins": [
 				{

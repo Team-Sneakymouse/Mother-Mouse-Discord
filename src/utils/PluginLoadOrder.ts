@@ -28,6 +28,9 @@ export type LoadLoop = { plugins: string[]; closing: OrderLink };
 const record = (value: unknown): Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : []);
+/** Paper's own file also takes one name without a list, and these words for false. */
+const stringOrList = (value: unknown): string[] => (typeof value === "string" ? [value] : strings(value));
+const isFalse = (value: unknown): boolean => /^(false|no|off|n|f|0)$/i.test(String(value));
 
 /** Throws when the text is not a plugin descriptor. */
 export function parseDescriptor(file: DescriptorFile, text: string): PluginDescriptor {
@@ -52,10 +55,10 @@ export function parseDescriptor(file: DescriptorFile, text: string): PluginDescr
 	return {
 		name: String(yaml.name),
 		file,
-		provides: strings(yaml.provides),
+		provides: stringOrList(yaml.provides),
 		after: ordered("BEFORE"),
 		before: ordered("AFTER"),
-		uses: dependencies.filter((entry) => entry["join-classpath"] !== false).map(({ plugin }) => plugin),
+		uses: dependencies.filter((entry) => !isFalse(entry["join-classpath"])).map(({ plugin }) => plugin),
 	};
 }
 type DependencyEntry = { plugin: string; load?: unknown; "join-classpath"?: unknown };
@@ -108,9 +111,16 @@ function path(links: OrderLink[], from: string, to: string): string[] | undefine
 	}
 }
 
-/** The plugins that load at the next start: a jar in the update folder only replaces an installed plugin of its name. */
+/**
+ * The plugins that load at the next start: a jar in the update folder replaces one installed jar of its plugin. A second
+ * installed jar of the same plugin stays and loads too.
+ */
 export function nextStart(installed: PluginDescriptor[], staged: PluginDescriptor[]): PluginDescriptor[] {
-	return installed.map((plugin) => staged.find((update) => update.name === plugin.name) ?? plugin);
+	const waiting = [...staged];
+	return installed.map((plugin) => {
+		const index = waiting.findIndex((update) => update.name === plugin.name);
+		return index < 0 ? plugin : waiting.splice(index, 1)[0];
+	});
 }
 
 /**
@@ -123,7 +133,7 @@ export function closedLoop(before: PluginDescriptor[], after: PluginDescriptor[]
 	const links = orderLinks(after);
 	const real = new Set(after.map((plugin) => plugin.name));
 	let found: LoadLoop | undefined;
-	let cost = Infinity;
+	let best = Infinity;
 	for (const closing of links) {
 		if (known.has(key(closing))) continue;
 		const back = path(links, closing.to, closing.from);
@@ -131,10 +141,10 @@ export function closedLoop(before: PluginDescriptor[], after: PluginDescriptor[]
 		// Start at the plugin that waits; names that are only provided are steps of their provider.
 		const plugins = [closing.from, ...back.slice(0, -1)].filter((name) => real.has(name));
 		// Name a link of the jar itself where there is one, then the shortest loop.
-		const own = plugins.length + (closing.by === jar ? 0 : 10_000);
-		if (own < cost) {
+		const rank = plugins.length + (closing.by === jar ? 0 : after.length);
+		if (rank < best) {
 			found = { plugins, closing };
-			cost = own;
+			best = rank;
 		}
 	}
 	return found;
@@ -146,15 +156,15 @@ export function describeLoop(plugins: string[]): string {
 	return [...shown, plugins[0]].join(" → ");
 }
 
-/** What the pusher is told, after the jar's name: the loop, the link that closes it and the usual fix. */
+/** What the pusher is told: the loop, the link that closes it and the usual fix. */
 export function explainLoop({ plugins, closing }: LoadLoop): string {
 	const { by, target, setting } = closing;
 	const link = by.file === "plugin.yml" || setting === "provides" ? `\`${setting}: ${target}\`` : `\`${target}\` with \`${setting}\``;
 	const fix =
 		by.file === "plugin.yml"
-			? "`plugin.yml` can't give class access without order, so one link of the loop has to go, usually another plugin's `load: BEFORE`."
+			? "`plugin.yml` can't leave the order out, so change another link of the loop: usual fix `load: OMIT` with `join-classpath: true` in place of a `load: BEFORE`."
 			: setting === "provides"
-				? "Take one link of the loop out, usually a `load: BEFORE`."
+				? "Usual fix: `load: OMIT` with `join-classpath: true` in place of a `load: BEFORE` in the loop."
 				: "Usual fix: `load: OMIT` with `join-classpath: true` there.";
-	return `it closes a plugin load-order loop: ${describeLoop(plugins)} (each waits for the next). The closing link is ${link} in ${by.name}'s \`${by.file}\`. ${fix}`;
+	return `It closes a plugin load-order loop: ${describeLoop(plugins)} (each waits for the next). The closing link is ${link} in ${by.name}'s \`${by.file}\`. ${fix}`;
 }

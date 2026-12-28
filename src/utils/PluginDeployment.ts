@@ -39,9 +39,9 @@ const CHECK_LIMIT = 300_000;
 
 /** The jar was not delivered, and trying again gives the same answer until a jar changes. */
 export class LoadLoopError extends Error {
-	/** `reason` explains the loop, the closing link and the fix, starting with "it". */
+	/** `reason` explains the loop, the closing link and the fix. */
 	constructor(readonly reason: string) {
-		super(`Not delivered: ${reason}`);
+		super(`Not delivered. ${reason}`);
 	}
 }
 
@@ -129,18 +129,16 @@ function publishedFiles(files: RemoteFile[], artifact: Artifact): string[] {
 	return [...oldFiles(files, artifact), ...files.filter((file) => file.is_file && file.name === artifact.filename).map((file) => file.name)];
 }
 
-/** `unread` names the jars whose load order could not be checked. */
-export type Deployment = Artifact & { firstInstall: boolean; unread: string[] };
+/** `unchecked` says what the load-order check had to leave out; empty when it was complete. */
+export type Deployment = Artifact & { firstInstall: boolean; unchecked: string };
 
-/** A sentence about the jars the load-order check had to leave out, or nothing. `jar` is the delivered one. */
-export function unreadNote(unread: string[], jar: string): string {
+function unreadNote(unread: string[]): string {
 	if (!unread.length) return "";
-	if (unread.includes(jar)) return " Its load order was not checked: its plugin descriptor can't be read.";
 	const names = unread
 		.slice(0, 3)
 		.map((name) => `\`${name}\``)
 		.join(", ");
-	return ` Load order not checked against ${unread.length} unreadable JAR(s): ${names}${unread.length > 3 ? ", …" : ""}.`;
+	return `Load order not checked against ${unread.length} unreadable JAR(s): ${names}${unread.length > 3 ? ", …" : ""}.`;
 }
 /**
  * Whether the exact release JAR is in the server's live folder or staged for Paper's next restart,
@@ -173,7 +171,8 @@ export class PluginDeployment {
 		for (let waited = 0; ; ) {
 			const response = await this.request(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(init.signal ? [init.signal] : [])]) });
 			if (response.ok) return response;
-			// The panel allows 256 requests a minute; reading every jar of a server for the first time takes more.
+			// The panel allows 256 requests a minute, and reading every jar of a server for the first time takes more. Every
+			// request waits, because the ones after such a check meet the same limit.
 			const wait = Math.min(60, Math.max(1, Number(response.headers.get("Retry-After")) || 10)) * 1000;
 			if (response.status !== 429 || waited + wait > RATE_LIMIT_WAIT) throw new Error(`Request failed (HTTP ${response.status})`, { cause: response.status });
 			waited += wait;
@@ -315,22 +314,22 @@ export class PluginDeployment {
 	}
 
 	/**
-	 * Refuses a Paper plugin that closes a load-order loop among the plugins of the server's next start. Returns the jars
-	 * that could not be read, in time or at all: they are left out of the check instead of blocking every delivery.
+	 * Refuses a Paper plugin that closes a load-order loop among the plugins of the server's next start. Jars that can't be
+	 * read, in time or at all, are left out of the check instead of blocking every delivery; the result names them.
 	 */
 	private async checkLoadOrder(
 		server: string,
 		installed: RemoteFile[],
 		staged: RemoteFile[],
 		jar: { name: string; bytes: Uint8Array; firstInstall: boolean; deletes: string[] },
-	): Promise<string[]> {
+	): Promise<string> {
 		let plugin: PluginDescriptor | null;
 		try {
 			plugin = await readDescriptor(async (start, end) => jar.bytes.subarray(start, end), jar.bytes.length);
 		} catch {
 			plugin = null;
 		}
-		if (!plugin) return [jar.name];
+		if (!plugin) return "The JAR's own load order was not checked: its plugin descriptor can't be read.";
 		this.descriptors.set({ name: jar.name, size: jar.bytes.length }, plugin);
 		const unread: string[] = [];
 		const limit = AbortSignal.timeout(this.checkLimit);
@@ -362,11 +361,13 @@ export class PluginDeployment {
 		this.descriptors.save();
 		const before = nextStart(plugins, updates);
 		// A first install loads beside whatever is there, and may itself be replaced by a staged jar of its plugin. An update
-		// replaces the installed plugin, also when that one couldn't be read.
-		const after = jar.firstInstall ? nextStart([...plugins, plugin], remaining) : [...before.filter((other) => other.name !== plugin.name), plugin];
+		// takes the place of what is staged for its plugin, and counts too when the installed jar couldn't be read.
+		const others = updates.filter((other) => other.name !== plugin.name);
+		const installedPlugins = plugins.some((other) => other.name === plugin.name) ? plugins : [...plugins, plugin];
+		const after = jar.firstInstall ? nextStart([...plugins, plugin], remaining) : nextStart(installedPlugins, [plugin, ...others]);
 		const loop = closedLoop(before, after, plugin);
 		if (loop) throw new LoadLoopError(explainLoop(loop));
-		return unread;
+		return unreadNote(unread);
 	}
 
 	/** Checks which releases already have their exact JAR on the server. Unreadable folders count as empty. */
@@ -440,7 +441,7 @@ export class PluginDeployment {
 		if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error("Release is not a JAR archive");
 		let firstInstall = false;
 		let staleStaged: string[] = [];
-		let unread: string[] = [];
+		let unchecked = "";
 		if (directory === UPDATE_FOLDER) {
 			// Paper ignores staged JARs without an installed copy, so new plugins go straight into plugins.
 			await this.ensureDirectory(server, "/plugins");
@@ -452,7 +453,7 @@ export class PluginDeployment {
 				// Leftover staged copies would replace the new install on the next restart. They are deleted below.
 				staleStaged = publishedFiles(staged, artifact);
 			}
-			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes, firstInstall, deletes: staleStaged });
+			unchecked = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes, firstInstall, deletes: staleStaged });
 		}
 		await this.ensureDirectory(server, directory);
 		const signed = await this.api<{ attributes: { url: string } }>(`/servers/${encodeURIComponent(server)}/files/upload`);
@@ -473,6 +474,6 @@ export class PluginDeployment {
 		} catch {
 			throw new Error(`${artifact.version} uploaded, but cleanup failed; check for older JARs before restarting`);
 		}
-		return { ...artifact, firstInstall, unread };
+		return { ...artifact, firstInstall, unchecked };
 	}
 }
