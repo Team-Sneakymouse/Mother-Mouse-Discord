@@ -20,6 +20,7 @@ import GithubPrStatus, {
 	pullRequestAlert,
 	reviewAlert,
 	reviewCommentAlert,
+	reviewStatusAlert,
 	reviewVerdict,
 } from "../src/GithubPrStatus.ts";
 
@@ -717,6 +718,7 @@ function liveChannel(number: number) {
 		get: async (path: string) => {
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}/comments`) return { data: comments };
 			if (path === `/repos/Team-Sneakymouse/a/pulls/${number}/reviews`) return { data: reviews };
+			if (path === "/repos/Team-Sneakymouse/a/pulls") return { data: live.state === "open" ? [{ ...pr(1), draft: false, head: { sha: "other" } }, live] : [] };
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}`) return { data: { closed_by: { login: "gh-closer" } } };
 			assert.equal(path, `/repos/Team-Sneakymouse/a/pulls/${number}`);
 			return { data: live };
@@ -864,6 +866,74 @@ test("review and comment events without a verdict change nothing", () => {
 	assert.equal(comment(reviewer, marker("skipped"), { number: 46 }), undefined, "Comments on issues are ignored");
 	assert.throws(() => reviewAlert({} as never, api)({ action: "submitted" }));
 	assert.throws(() => reviewCommentAlert({} as never, api)({ action: "created" }));
+});
+
+const statusEvent = (id: number, state: string, sha: string, overrides: Record<string, unknown> = {}) => ({
+	id,
+	sha,
+	state,
+	context: "MotherMouse review",
+	created_at: new Date().toISOString(),
+	sender: reviewer,
+	repository: repo("a"),
+	...overrides,
+});
+
+test("the Merge button is blocked while the PR's commit waits for or is in review, also in messages posted meanwhile", async () => {
+	const { client, api, live, reviews, post, event, row } = liveChannel(42);
+	live.head = { sha: "first" };
+	const alert = reviewStatusAlert(client, api);
+	const status = async (...args: Parameters<typeof statusEvent>) => alert(statusEvent(...args))?.send();
+	const shown = (index = 0) => [row(index).button.label, row(index).button.style, !!row(index).button.disabled];
+	const blocked = ["Merge (in review)", 3, true];
+	const open = ["Merge", 3, false];
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(42), draft: false, head: { sha: "first" } }));
+
+	assert.equal(alert(statusEvent(1, "pending", "first", { context: "ci" })), undefined, "Other statuses do not block merging");
+	assert.equal(alert(statusEvent(1, "pending", "first", { sender: { login: "dani" } })), undefined);
+	assert.throws(() => alert({ state: "pending" }));
+
+	await status(10, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	await status(11, "pending", "first");
+	await pullRequestAlert(client, api)(event("opened"))?.send();
+	assert.deepEqual(shown(1), blocked);
+
+	// The review is posted just before the final status, which then settles the button.
+	reviews.push({ user: reviewer, body: marker("block", "first"), submitted_at: "2026-12-28T14:00:00Z" });
+	await reviewAlert(client, api)({ review: reviews[0], pull_request: { number: 42 }, repository: repo("a") })?.send();
+	assert.deepEqual(shown(), blocked);
+	await status(12, "failure", "first");
+	for (const index of [0, 1]) assert.deepEqual(shown(index), ["Merge anyway", 4, false]);
+	await status(11, "pending", "first");
+	assert.deepEqual(shown(), ["Merge anyway", 4, false], "An older event arriving late changes nothing");
+
+	// Another review of the same commit blocks the button again until it passes.
+	await status(13, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	reviews.push({ user: reviewer, body: marker("pass", "first"), submitted_at: "2026-12-28T15:00:00Z" });
+	await status(14, "success", "first");
+	assert.deepEqual(shown(), open);
+
+	// Pushes are not reviewed, so a push during a review unblocks the button.
+	await status(15, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	live.head = { sha: "second" };
+	await pullRequestAlert(client, api)(event("synchronize"))?.send();
+	assert.deepEqual(shown(), open);
+	await status(16, "failure", "first");
+	assert.deepEqual(shown(), open);
+});
+
+test("a review whose end was never reported stops blocking the button", async () => {
+	const { client, api, live, post, row } = liveChannel(43);
+	live.head = { sha: "stuck" };
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(43), draft: false, head: { sha: "stuck" } }));
+	const minutesAgo = (minutes: number) => ({ created_at: new Date(Date.now() - minutes * 60 * 1000).toISOString() });
+	await reviewStatusAlert(client, api)(statusEvent(1, "pending", "stuck", minutesAgo(29)))?.send();
+	assert.equal(row(0).button.disabled, true);
+	await reviewStatusAlert(client, api)(statusEvent(2, "pending", "stuck", minutesAgo(31)))?.send();
+	assert.deepEqual([row(0).button.label, !!row(0).button.disabled], ["Merge", false]);
 });
 
 test("the daily digest shows the review verdict too", async () => {

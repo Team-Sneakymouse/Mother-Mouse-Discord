@@ -168,11 +168,26 @@ async function isAdvisedAgainst(api: { get: GithubGet }, pull: PullRef & { head:
 	return latest?.verdict === "block" && latest.head === pull.head.sha;
 }
 
-function pullButton(pull: PullRef & { draft: boolean; advisedAgainst?: boolean }): ButtonBuilder {
+const REVIEW_STATUS = "MotherMouse review";
+// Reviews wait in line and take minutes. The limit keeps a missed event or an outage from blocking the button for good.
+const REVIEW_LIMIT = 30 * 60 * 1000;
+// The reviewer's latest status per commit. Fed by status events alone, so the token needs no access to commit statuses.
+const reviewStatuses = new Map<string, { id: number; pending: boolean; since: number }>();
+
+const commitKey = (repository: string, sha: string) => `${repository.toLowerCase()}@${sha}`;
+
+function isInReview(pull: PullRef & { head: { sha: string } }): boolean {
+	const status = reviewStatuses.get(commitKey(pull.repository, pull.head.sha));
+	return !!status?.pending && Date.now() - status.since < REVIEW_LIMIT;
+}
+
+function pullButton(pull: PullRef & { draft: boolean; head: { sha: string }; advisedAgainst?: boolean }): ButtonBuilder {
 	if (pull.draft) {
 		return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open draft").setURL(`https://github.com/${pull.repository}/pull/${pull.number}`);
 	}
 	const button = new ButtonBuilder().setCustomId(mergeId(pull));
+	// Still green: grey means the PR is done.
+	if (isInReview(pull)) return button.setStyle(ButtonStyle.Success).setLabel("Merge (in review)").setDisabled(true);
 	if (pull.advisedAgainst) return button.setStyle(ButtonStyle.Danger).setLabel("Merge anyway");
 	return button.setStyle(ButtonStyle.Success).setLabel("Merge");
 }
@@ -298,7 +313,44 @@ export function pullRequestAlert(client: Client, api: { get: GithubGet }) {
 		if (ROW_ACTIONS.has(event.action)) return { send: () => updatePullRows(client, api, pull) };
 		// Dependabot PRs still appear in the daily digest; they are just not announced one by one.
 		if (event.action !== "opened" || pull.user?.login === "dependabot[bot]") return;
+		// Formatted when posted, so a review that started meanwhile already blocks the button.
 		return { send: () => oneAtATime(() => sendToPrChannel(client, formatPullRequestAlert(pull))) };
+	};
+}
+
+const statusEventSchema = z.object({
+	id: z.number().int(),
+	sha: z.string(),
+	context: z.string(),
+	state: z.string(),
+	created_at: z.string(),
+	sender: z.object({ login: z.string() }),
+	repository: repositorySchema,
+});
+
+/**
+ * Handler for GitHub `status` webhook events: blocks the Merge buttons of the PRs at a commit while our
+ * reviewer has it in line or in review. Returns undefined for every other status. Throws a ZodError for
+ * malformed payloads.
+ */
+export function reviewStatusAlert(client: Client, api: { get: GithubGet }) {
+	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
+		const { repository, ...status } = statusEventSchema.parse(payload);
+		if (status.context !== REVIEW_STATUS || status.sender.login !== REVIEWER) return;
+		return {
+			send: async () => {
+				const key = commitKey(repository.full_name, status.sha);
+				// Events can arrive out of order; an older "pending" must not block the button again.
+				if (status.id > (reviewStatuses.get(key)?.id ?? 0)) {
+					reviewStatuses.set(key, { id: status.id, pending: status.state === "pending", since: Date.parse(status.created_at) });
+				}
+				// The event names no PR.
+				const pulls = await pages(api, `/repos/${repository.full_name}/pulls`, { state: "open" }, pullRequestSchema);
+				for (const { number, head } of pulls) {
+					if (head.sha === status.sha) await updatePullRows(client, api, { repository: repository.full_name, number });
+				}
+			},
+		};
 	};
 }
 
@@ -590,7 +642,7 @@ async function liveRow(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdat
 		return { state: "closed", text, button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
 	}
 	const advisedAgainst = !live.draft && (await isAdvisedAgainst(api, { ...pull, head: live.head }));
-	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, advisedAgainst }).toJSON() };
+	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, head: live.head, advisedAgainst }).toJSON() };
 }
 
 /** Look up the live state of every PR in one digest message that is not already marked merged. */

@@ -74,6 +74,8 @@ row of that PR in each of them; older messages stay as they are.
 |---|---|
 | `pull_request`: closed, reopened, converted to draft, ready for review, edited, new commits | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
 | `pull_request_review` or `issue_comment` with a verdict from our PR reviewer | The button for the live state and the verdict |
+| `status` with the context `MotherMouse review`, pending | Green but disabled **Merge (in review)**; grey is kept for finished PRs |
+| `status` with the context `MotherMouse review`, finished | The button for the live state and the verdict |
 
 Our own PR reviewer (kept in LoM Operations) reviews a PR when it is opened, reopened or
 marked ready, and again when a team member comments `/review`. It posts as the GitHub user
@@ -100,9 +102,17 @@ The reviewer does not review again after a push, so a push counts as the fix: on
 head differs from the marker's `head`, the button is a green **Merge** again. This includes
 commits pushed while the review was running.
 
-Nothing disables the button of an open PR, neither CI checks nor a review that is still
-running: the reviewer does not report when it starts, so a PR can be merged before its
-verdict arrives.
+The reviewer also sets the commit status `MotherMouse review` on the PR's head: `pending`
+while the PR waits in line or is in review, then `success` or `failure`. Only `pending`
+disables the button; CI checks and other statuses do not. The verdict is always taken from
+the marker, which is posted just before the final status. The status event names no PR, so
+the bot looks up the repository's open PRs at that commit. A push moves the PR to a commit
+without a status, which ends the block.
+
+Pending reviews are kept in memory, from the events alone, so the token needs no access to
+commit statuses. They are forgotten when the bot restarts, and a review counts as pending
+for at most 30 minutes. A button still disabled after that comes back with the PR's next
+event or a manual refresh.
 
 Posting and editing PR messages runs one task at a time, so simultaneous events,
 clicks and refreshes never overwrite each other. A Merge click is remembered in
@@ -110,9 +120,8 @@ memory, so the PR's other messages also name the Discord user instead of the bot
 GitHub account. If GitHub or Discord fails, the delivery returns 503 and can be
 redelivered by hand.
 
-The organization webhook must have the **Pull requests**, **Pull request reviews** and
-**Issue comments** events enabled. Without **Pull request reviews**, a verdict shows only
-after the PR's next event, a manual refresh or in the next daily digest.
+The organization webhook must have the **Pull requests**, **Pull request reviews**, **Issue
+comments** and **Statuses** events enabled.
 
 ## New PR alerts
 

@@ -51,7 +51,7 @@ TwitchShame(client, server);
 // GitHub signatures cover the raw body, which express.json() would consume.
 import PushTracking from "./PushTracking/index.js";
 import ReposiliteWebhook from "./ReposiliteWebhook.js";
-import { createGithubApi, issueAlert, pullRequestAlert, reviewAlert, reviewCommentAlert } from "./GithubPrStatus.js";
+import { createGithubApi, issueAlert, pullRequestAlert, reviewAlert, reviewCommentAlert, reviewStatusAlert } from "./GithubPrStatus.js";
 const github = createGithubApi(process.env.GITHUB_TOKEN ?? "");
 const pushTracking =
 	process.env.PRODUCTION === "TRUE"
@@ -60,6 +60,7 @@ const pushTracking =
 				issues: issueAlert(client),
 				pull_request_review: reviewAlert(client, github),
 				issue_comment: reviewCommentAlert(client, github),
+				status: reviewStatusAlert(client, github),
 			})
 		: undefined;
 if (process.env.PRODUCTION === "TRUE") ReposiliteWebhook(client, server, pushTracking);
