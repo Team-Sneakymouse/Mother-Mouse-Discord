@@ -7,3 +7,5 @@ test.ts
 tools/
 /share/reposilite-commits.json
 /share/reposilite-commits.json.tmp
+/share/plugin-descriptors.json
+/share/plugin-descriptors.json.tmp

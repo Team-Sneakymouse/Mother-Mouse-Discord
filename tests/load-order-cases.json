@@ -1,0 +1,474 @@
+{
+	"about": "Shared by Mother-Mouse-Discord (tests/) and lom-release (tool/): what Paper makes of plugin descriptors. Change both copies together. \"A > B\": A waits for B. loop: one loop of the set, each waiting for the next.",
+	"cases": [
+		{
+			"name": "BEFORE both ways is a loop",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Beta:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Alpha > Beta", "Beta > Alpha"],
+			"loop": ["Alpha", "Beta"]
+		},
+		{
+			"name": "OMIT, and no load at all, add no order",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Beta:",
+						"      load: OMIT",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Gamma",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "AFTER is the other way round",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Beta:",
+						"      load: AFTER",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": ["name: Beta", "main: com.example.Main", "version: '1'"]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "AFTER closes a loop with BEFORE",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Beta:",
+						"      load: AFTER",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Gamma:",
+						"      load: AFTER",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Gamma",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: AFTER",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Alpha > Gamma", "Beta > Alpha", "Gamma > Beta"],
+			"loop": ["Alpha", "Gamma", "Beta"]
+		},
+		{
+			"name": "a plugin that is not in the set does not count",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Missing:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "a loop through third-party plugins with plugin.yml",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    MythicThing:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: MythicThing", "main: com.example.Main", "version: 1", "softdepend: [SpellThing, Vault]"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: SpellThing", "main: com.example.Main", "version: 1", "depend:", "  - \"Alpha\""]
+				}
+			],
+			"links": ["Alpha > MythicThing", "MythicThing > SpellThing", "SpellThing > Alpha"],
+			"loop": ["Alpha", "MythicThing", "SpellThing"]
+		},
+		{
+			"name": "loadbefore is the reverse of depend",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "loadbefore:", "- Beta", "- Missing"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: Beta", "main: com.example.Main", "version: 1"]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "loadbefore wins over softdepend in the same file",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "softdepend: [Beta]", "loadbefore: [Beta]"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: Beta", "main: com.example.Main", "version: 1"]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "a plugin.yml plugin gives way when the other names it back",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "softdepend: [Beta]"]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Beta > Alpha"],
+			"loop": null
+		},
+		{
+			"name": "it gives way to OMIT too, but not without class access",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "softdepend: [Beta, Gamma]"]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: OMIT",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Gamma",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: OMIT",
+						"      required: false",
+						"      join-classpath: false"
+					]
+				}
+			],
+			"links": ["Alpha > Gamma"],
+			"loop": null
+		},
+		{
+			"name": "two plugin.yml plugins that name each other have no order",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: Alpha", "main: com.example.Main", "version: 1", "softdepend: [Beta]"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: Beta", "main: com.example.Main", "version: 1", "depend: [Alpha]"]
+				}
+			],
+			"links": [],
+			"loop": null
+		},
+		{
+			"name": "provides stands for the providing plugin",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    OldName:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: '1'",
+						"provides: [OldName, OlderName]",
+						"dependencies:",
+						"  server:",
+						"    Alpha:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Alpha > OldName", "Beta > Alpha", "OldName > Beta", "OlderName > Beta"],
+			"loop": ["Alpha", "Beta"]
+		},
+		{
+			"name": "a plugin that really has a provided name waits for the provider",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: WorldThing", "main: com.example.Main", "version: 1", "softdepend: [Alpha]"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: FastWorldThing", "main: com.example.Main", "version: 1", "provides: [ WorldThing ]"]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"name: Alpha",
+						"main: com.example.Main",
+						"version: '1'",
+						"dependencies:",
+						"  server:",
+						"    FastWorldThing:",
+						"      load: BEFORE",
+						"      required: false",
+						"      join-classpath: true"
+					]
+				}
+			],
+			"links": ["Alpha > FastWorldThing", "WorldThing > Alpha", "WorldThing > FastWorldThing"],
+			"loop": null
+		},
+		{
+			"name": "plugin.yml names with spaces are read with underscores",
+			"plugins": [
+				{
+					"file": "plugin.yml",
+					"text": ["name: My Plugin", "main: com.example.Main", "version: 1"]
+				},
+				{
+					"file": "plugin.yml",
+					"text": ["name: Beta", "main: com.example.Main", "version: 1", "depend: [My Plugin]"]
+				}
+			],
+			"links": ["Beta > My_Plugin"],
+			"loop": null
+		},
+		{
+			"name": "everything else in a descriptor is ignored",
+			"plugins": [
+				{
+					"file": "paper-plugin.yml",
+					"text": [
+						"# depend: [Beta]",
+						"name: \"Alpha\" # the name",
+						"main: com.example.Main",
+						"version: '1'",
+						"description: >",
+						"  Folded text:",
+						"  depend: [Beta]",
+						"authors: [One, \"Two, Three\"]",
+						"dependencies:",
+						"  bootstrap:",
+						"    Beta:",
+						"      load: BEFORE",
+						"  server:",
+						"",
+						"    # Optional: \"quoted\" note",
+						"    Beta: # why",
+						"      load: \"OMIT\"",
+						"      required: false",
+						"      join-classpath: true",
+						"    'Gamma': { load: BEFORE, required: false }",
+						"permissions:",
+						"  alpha.use:",
+						"    description: \"Say: hi\"",
+						"    children:",
+						"      depend: true"
+					]
+				},
+				{
+					"file": "plugin.yml",
+					"text": [
+						"name: Beta",
+						"main: com.example.Main",
+						"version: 1",
+						"description: Runs over",
+						"  two lines",
+						"softdepend: [Alpha, # first",
+						"  Gamma ]",
+						"commands:",
+						"  beta:",
+						"    usage: |",
+						"      /<command>",
+						"    aliases: [b]",
+						"    softdepend: [Nothing]"
+					]
+				},
+				{
+					"file": "paper-plugin.yml",
+					"text": ["name: Gamma", "main: com.example.Main", "version: '1'"]
+				}
+			],
+			"links": ["Alpha > Gamma", "Beta > Gamma"],
+			"loop": null
+		}
+	]
+}

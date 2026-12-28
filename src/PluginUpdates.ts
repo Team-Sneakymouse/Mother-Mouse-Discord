@@ -10,7 +10,8 @@ import {
 	SlashCommandBuilder,
 } from "discord.js";
 import { managedServersFromEnv } from "./utils/LomRelease.js";
-import { compatible, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
+import { compatible, mavenOptions, PluginDeployment, type Server, unreadNote } from "./utils/PluginDeployment.js";
+import { storedDescriptors } from "./utils/PluginDescriptors.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
 import { parseRoute, pending, PREFIX, readState, renderState, selectArtifacts, type UpdateState } from "./utils/PluginUpdateMessage.js";
 
@@ -28,7 +29,7 @@ function deployment(): PluginDeployment {
 	const applicationKey = process.env.PELICAN_APPLICATION_KEY;
 	const clientKey = process.env.PELICAN_CLIENT_KEY;
 	if (!host || !applicationKey || !clientKey) throw new Error("PELICAN_API_HOST, PELICAN_APPLICATION_KEY and PELICAN_CLIENT_KEY must be configured");
-	return new PluginDeployment(host, applicationKey, clientKey, fetch, mavenOptions(process.env));
+	return new PluginDeployment(host, applicationKey, clientKey, fetch, mavenOptions(process.env), storedDescriptors);
 }
 
 function snapshot(message: Message) {
@@ -195,7 +196,8 @@ export class PluginUpdatesController {
 			for (const { id, version } of pending(state)) {
 				await message.edit(renderState(state, [], [], `Uploading **${id}** (${state.completed.length}/${state.selected.length} completed)…`));
 				try {
-					await service.deploy(server, id, { version });
+					const { unread } = await service.deploy(server, id, { version });
+					if (unread.length) await this.error(interaction, new Error(`${id} was uploaded.${unreadNote(unread)}`));
 				} catch (error) {
 					await this.error(interaction, new Error(`${id}: ${error instanceof Error ? error.message : "Unexpected error"}`));
 					continue;

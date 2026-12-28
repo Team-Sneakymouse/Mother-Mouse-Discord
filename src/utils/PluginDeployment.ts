@@ -1,4 +1,8 @@
+import { setTimeout } from "node:timers/promises";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
+import { DescriptorStore, readDescriptor } from "./PluginDescriptors.js";
+import { closedLoop, explainLoop, nextStart, type PluginDescriptor } from "./PluginLoadOrder.js";
+import type { ReadRange } from "./ZipEntries.js";
 
 export const MAVEN = "https://maven.sneakyrp.com";
 /** The in-house group's Maven path. */
@@ -27,7 +31,17 @@ export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promi
 /** How the Maven server is read. Requests are anonymous unless both credentials are set. */
 export type MavenOptions = { username?: string; password?: string; repository?: string };
 type Listing<T> = { data: { attributes: T }[]; meta?: { pagination?: { current_page: number; total_pages: number } } };
-type RemoteFile = { name: string; is_file: boolean; size: number };
+type RemoteFile = { name: string; is_file: boolean; size: number; modified_at?: string };
+/** Milliseconds a request waits in total while the host answers "too many requests". */
+const RATE_LIMIT_WAIT = 180_000;
+
+/** The jar was not delivered, and trying again gives the same answer until a jar changes. */
+export class LoadLoopError extends Error {
+	/** `reason` explains the loop, the closing link and the fix, starting with "it". */
+	constructor(readonly reason: string) {
+		super(`Not delivered: ${reason}`);
+	}
+}
 
 export function segment(value: string): string {
 	if (!/^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/.test(value)) throw new Error("Invalid Maven path segment");
@@ -113,7 +127,18 @@ function publishedFiles(files: RemoteFile[], artifact: Artifact): string[] {
 	return [...oldFiles(files, artifact), ...files.filter((file) => file.is_file && file.name === artifact.filename).map((file) => file.name)];
 }
 
-export type Deployment = Artifact & { firstInstall: boolean };
+/** `unread` names the jars whose load order could not be checked. */
+export type Deployment = Artifact & { firstInstall: boolean; unread: string[] };
+
+/** A sentence about the jars the load-order check had to leave out, or nothing. */
+export function unreadNote(unread: string[]): string {
+	if (!unread.length) return "";
+	const names = unread
+		.slice(0, 3)
+		.map((name) => `\`${name}\``)
+		.join(", ");
+	return ` Load order not checked against ${unread.length} unreadable JAR(s): ${names}${unread.length > 3 ? ", …" : ""}.`;
+}
 /**
  * Whether the exact release JAR is in the server's live folder or staged for Paper's next restart,
  * and whether an older published version is in either. All false means the plugin is missing.
@@ -130,6 +155,8 @@ export class PluginDeployment {
 		private clientKey: string,
 		private request: Fetch = fetch,
 		maven: MavenOptions = {},
+		private descriptors: DescriptorStore = new DescriptorStore(),
+		private sleep: (ms: number) => Promise<unknown> = setTimeout,
 	) {
 		const url = new URL(host);
 		if (url.protocol !== "https:") throw new Error("PELICAN_API_HOST must use HTTPS");
@@ -139,9 +166,15 @@ export class PluginDeployment {
 	}
 
 	private async get(url: string, init: RequestInit = {}): Promise<Response> {
-		const response = await this.request(url, { ...init, signal: AbortSignal.timeout(120_000) });
-		if (!response.ok) throw new Error(`Request failed (HTTP ${response.status})`, { cause: response.status });
-		return response;
+		for (let waited = 0; ; ) {
+			const response = await this.request(url, { ...init, signal: AbortSignal.timeout(120_000) });
+			if (response.ok) return response;
+			// The panel allows 256 requests a minute; reading every jar of a server for the first time takes more.
+			const wait = Math.min(60, Math.max(1, Number(response.headers.get("Retry-After")) || 10)) * 1000;
+			if (response.status !== 429 || waited + wait > RATE_LIMIT_WAIT) throw new Error(`Request failed (HTTP ${response.status})`, { cause: response.status });
+			waited += wait;
+			await this.sleep(wait);
+		}
 	}
 
 	/** Reads from the Maven server, the only origin that receives the Maven credentials. */
@@ -248,6 +281,65 @@ export class PluginDeployment {
 		}
 	}
 
+	/** The descriptor of a jar on the server, reading only the parts of the file that hold it. */
+	private async remoteDescriptor(server: string, directory: string, file: RemoteFile): Promise<PluginDescriptor | null> {
+		const known = this.descriptors.get(file);
+		if (known !== undefined) return known;
+		const signed = await this.api<{ attributes: { url: string } }>(
+			`/servers/${encodeURIComponent(server)}/files/download?file=${encodeURIComponent(`${directory}/${file.name}`)}`,
+		);
+		if (new URL(signed.attributes.url).protocol !== "https:") throw new Error("Download URL must use HTTPS");
+		let whole: Uint8Array | undefined;
+		const read: ReadRange = async (start, end) => {
+			if (!whole) {
+				const response = await this.get(signed.attributes.url, { headers: { Range: `bytes=${start}-${end - 1}` } });
+				const bytes = new Uint8Array(await response.arrayBuffer());
+				if (response.status === 206) return bytes;
+				// The node ignored the range and sent the file.
+				whole = bytes;
+			}
+			return whole.subarray(start, end);
+		};
+		const descriptor = await readDescriptor(read, file.size);
+		this.descriptors.set(file, descriptor);
+		return descriptor;
+	}
+
+	/**
+	 * Refuses a Paper plugin that closes a load-order loop among the plugins of the server's next start. Returns the jars
+	 * that could not be read: they are left out of the check instead of blocking every delivery to the server.
+	 */
+	private async checkLoadOrder(server: string, installed: RemoteFile[], staged: RemoteFile[], jar: { name: string; bytes: Uint8Array }): Promise<string[]> {
+		let plugin: PluginDescriptor | null;
+		try {
+			plugin = await readDescriptor(async (start, end) => jar.bytes.subarray(start, end), jar.bytes.length);
+		} catch {
+			plugin = null;
+		}
+		if (!plugin) return [jar.name];
+		this.descriptors.set({ name: jar.name, size: jar.bytes.length }, plugin);
+		const unread: string[] = [];
+		const readAll = async (directory: string, files: RemoteFile[]): Promise<PluginDescriptor[]> => {
+			const jars = files.filter((file) => file.is_file && file.name.endsWith(".jar"));
+			const found: (PluginDescriptor | null)[] = [];
+			for (let offset = 0; offset < jars.length; offset += 5) {
+				const read = jars.slice(offset, offset + 5).map((file) =>
+					this.remoteDescriptor(server, directory, file).catch(() => {
+						unread.push(file.name);
+						return null;
+					}),
+				);
+				found.push(...(await Promise.all(read)));
+			}
+			return found.filter((descriptor) => descriptor !== null);
+		};
+		const current = nextStart(await readAll("/plugins", installed), await readAll(UPDATE_FOLDER, staged));
+		this.descriptors.save();
+		const loop = closedLoop(current, plugin);
+		if (loop) throw new LoadLoopError(explainLoop(loop));
+		return unread;
+	}
+
 	/** Checks which releases already have their exact JAR on the server. Unreadable folders count as empty. */
 	async presence(server: Server, artifacts: Artifact[]): Promise<Map<string, Presence>> {
 		const types = artifacts.map((artifact) => typeFor(artifact.types, server));
@@ -319,15 +411,18 @@ export class PluginDeployment {
 		if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error("Release is not a JAR archive");
 		let firstInstall = false;
 		let staleStaged: string[] = [];
+		let unread: string[] = [];
 		if (directory === UPDATE_FOLDER) {
 			// Paper ignores staged JARs without an installed copy, so new plugins go straight into plugins.
 			await this.ensureDirectory(server, "/plugins");
 			const installed = await this.files(server, "/plugins");
+			const staged = installed.some((file) => !file.is_file && file.name === ".update") ? await this.files(server, UPDATE_FOLDER) : [];
+			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes });
 			if (!publishedFiles(installed, artifact).length) {
 				firstInstall = true;
 				directory = "/plugins";
 				// Leftover staged copies would replace the new install on the next restart.
-				if (installed.some((file) => !file.is_file && file.name === ".update")) staleStaged = publishedFiles(await this.files(server, UPDATE_FOLDER), artifact);
+				staleStaged = publishedFiles(staged, artifact);
 			}
 		}
 		await this.ensureDirectory(server, directory);
@@ -349,6 +444,6 @@ export class PluginDeployment {
 		} catch {
 			throw new Error(`${artifact.version} uploaded, but cleanup failed; check for older JARs before restarting`);
 		}
-		return { ...artifact, firstInstall };
+		return { ...artifact, firstInstall, unread };
 	}
 }

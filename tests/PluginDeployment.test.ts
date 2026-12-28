@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { deflateRawSync } from "node:zlib";
 import { data } from "../src/PluginUpdates.ts";
-import { type Artifact, deploymentTypes, type Fetch, type MavenOptions, mavenOptions, oldFiles, PluginDeployment } from "../src/utils/PluginDeployment.ts";
+import {
+	type Artifact,
+	deploymentTypes,
+	type Fetch,
+	LoadLoopError,
+	type MavenOptions,
+	mavenOptions,
+	oldFiles,
+	PluginDeployment,
+	unreadNote,
+} from "../src/utils/PluginDeployment.ts";
+import { DescriptorStore } from "../src/utils/PluginDescriptors.ts";
 
 const metadata = `<metadata><versioning><release>2.0</release><latest>3.0-SNAPSHOT</latest><versions><version>1.0</version><version>2.0</version></versions></versioning></metadata>`;
 const pom = (type: string) => `<project><properties><sneakyrp.deployment.type>${type}</sneakyrp.deployment.type></properties></project>`;
@@ -522,4 +538,173 @@ test("presence reports exact release JARs installed or staged, older published v
 		Mod: { installed: false, staged: false, outdated: false },
 	});
 	assert.deepEqual(listed.sort(), ["/mods", "/plugins", "/plugins/.update"]);
+});
+
+/** A jar of deflated entries, laid out as the format specifies: local headers with data, central directory, end record. */
+function jar(entries: Record<string, string>, padding = 0): Uint8Array {
+	const parts: Buffer[] = [];
+	const directory: Buffer[] = [];
+	let offset = 0;
+	const files = [["padding.bin", randomBytes(padding)] as const, ...Object.entries(entries).map(([name, text]) => [name, Buffer.from(text)] as const)];
+	for (const [name, content] of files) {
+		const data = deflateRawSync(content);
+		const local = Buffer.alloc(30);
+		local.writeUInt32LE(0x04034b50, 0);
+		local.writeUInt16LE(8, 8);
+		local.writeUInt16LE(name.length, 26);
+		// An extra field the directory doesn't have.
+		local.writeUInt16LE(4, 28);
+		const central = Buffer.alloc(46);
+		central.writeUInt32LE(0x02014b50, 0);
+		central.writeUInt16LE(8, 10);
+		central.writeUInt32LE(data.length, 20);
+		central.writeUInt16LE(name.length, 28);
+		central.writeUInt32LE(offset, 42);
+		parts.push(local, Buffer.from(name), Buffer.alloc(4), data);
+		directory.push(central, Buffer.from(name));
+		offset += 34 + name.length + data.length;
+	}
+	const listed = Buffer.concat(directory);
+	const end = Buffer.alloc(22);
+	end.writeUInt32LE(0x06054b50, 0);
+	end.writeUInt16LE(files.length, 10);
+	end.writeUInt32LE(listed.length, 12);
+	end.writeUInt32LE(offset, 16);
+	return new Uint8Array(Buffer.concat([...parts, listed, end]));
+}
+const paperJar = (name: string, before: string[] = [], padding = 0) =>
+	jar(
+		{
+			"plugin.yml": `name: ${name}\nsoftdepend: [Ignored]\n`,
+			"paper-plugin.yml": [`name: ${name}`, "dependencies:", "  server:", ...before.flatMap((other) => [`    ${other}:`, "      load: BEFORE"])].join("\n"),
+		},
+		padding,
+	);
+
+/** A panel whose server holds these jars, with Example 2.0 on Maven. `ranges: false` is a node that always sends whole files. */
+function panel(files: Record<string, Uint8Array | null>, example: Uint8Array, { ranges = true, limited = 0 } = {}) {
+	const downloads: string[] = [];
+	const waits: number[] = [];
+	let sent = 0;
+	const request: Fetch = async (input, init) => {
+		const url = new URL(String(input));
+		if (url.pathname.endsWith("maven-metadata.xml")) return new Response(metadata);
+		if (url.pathname.endsWith(".pom")) return new Response(pom("paper-plugin"));
+		if (url.hostname === "maven.sneakyrp.com") return new Response(example.slice());
+		if (url.pathname.endsWith("/client/servers/server")) return Response.json({ attributes: { description: "Lords of Minecraft" } });
+		if (url.pathname.endsWith("/files/list")) {
+			const directory = `${url.searchParams.get("directory")!.replace(/\/$/, "")}/`;
+			const names = Object.keys(files).filter((path) => path.startsWith(directory));
+			const direct = names.filter((path) => !path.slice(directory.length).includes("/"));
+			const folders = new Set(names.filter((path) => !direct.includes(path)).map((path) => path.slice(directory.length).split("/")[0]));
+			return Response.json(
+				listing([
+					...[...folders].map((name) => ({ name, is_file: false, size: 0 })),
+					...direct.map((path) => ({ ...file(path.slice(directory.length), files[path]?.length ?? 100), modified_at: "2026-12-28T10:00:00+00:00" })),
+				]),
+			);
+		}
+		if (url.pathname.endsWith("/files/download")) {
+			if (limited-- > 0) return new Response(null, { status: 429, headers: { "Retry-After": "7" } });
+			downloads.push(url.searchParams.get("file")!);
+			return Response.json({ attributes: { url: `https://wings.example/download/file?path=${encodeURIComponent(url.searchParams.get("file")!)}` } });
+		}
+		if (url.pathname === "/download/file") {
+			assert.equal(new Headers(init?.headers).get("Authorization"), null);
+			const content = files[url.searchParams.get("path")!];
+			if (!content) return new Response(null, { status: 500 });
+			const [, start, last] = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init?.headers).get("Range")!)!;
+			const body = ranges ? content.slice(Number(start), Number(last) + 1) : content.slice();
+			sent += body.length;
+			return new Response(body, { status: ranges ? 206 : 200 });
+		}
+		if (url.pathname.endsWith("/files/create-folder")) return new Response(null, { status: 204 });
+		if (url.pathname.endsWith("/files/upload")) return Response.json({ attributes: { url: "https://wings.example/upload/file?token=signed" } });
+		if (url.pathname === "/upload/file") {
+			files[`${url.searchParams.get("directory")}/Example-2.0.jar`] = example;
+			return new Response(null, { status: 204 });
+		}
+		if (url.pathname.endsWith("/files/delete")) {
+			const { root, files: names } = JSON.parse(init?.body as string);
+			for (const name of names) delete files[`${root}/${name}`];
+			return new Response(null, { status: 204 });
+		}
+		throw new Error(`Unexpected request ${url}`);
+	};
+	const service = (store = new DescriptorStore()) =>
+		new PluginDeployment("https://panel.example/api", "application", "client", request, {}, store, async (ms) => {
+			waits.push(ms);
+		});
+	return { service, files, downloads, waits, sent: () => sent };
+}
+
+test("a jar that closes a load-order loop with installed and staged plugins is refused before anything changes on the server", async () => {
+	const files = {
+		"/plugins/Example-1.0.jar": paperJar("Example"),
+		"/plugins/Other.jar": paperJar("Other"),
+		"/plugins/Magic.jar": jar({ "plugin.yml": "name: Magic\nsoftdepend: [Example]" }),
+		"/plugins/.update/Other-new.jar": paperJar("Other", ["Magic"]),
+		"/plugins/readme.txt": null,
+	};
+	const before = Object.keys(files);
+	const server = panel(files, paperJar("Example", ["Other"]));
+	await assert.rejects(
+		server.service().deploy("server", "Example"),
+		(error) =>
+			error instanceof LoadLoopError &&
+			error.message ===
+				"Not delivered: it closes a plugin load-order loop: Example → Other → Magic → Example (each waits for the next). The closing link is `Other` with `load: BEFORE` in Example's `paper-plugin.yml`. Usual fix: `load: OMIT` with `join-classpath: true` there.",
+	);
+	assert.deepEqual(Object.keys(server.files), before);
+});
+
+test("a server that already has a loop still takes the jar that repairs it", async () => {
+	const server = panel(
+		{ "/plugins/Example-1.0.jar": paperJar("Example", ["Other"]), "/plugins/Other.jar": paperJar("Other", ["Example"]) },
+		paperJar("Example"),
+	);
+	assert.deepEqual((await server.service().deploy("server", "Example")).unread, []);
+	assert.ok(server.files["/plugins/.update/Example-2.0.jar"]);
+});
+
+test("descriptors are read in parts, once per jar, also after a restart; waiting out the panel's rate limit", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "descriptors-"));
+	try {
+		const store = () => new DescriptorStore(join(directory, "share", "descriptors.json"));
+		const published = "other-2026.12.28-0123456789ab.jar";
+		const files = {
+			"/plugins/Example-1.0.jar": paperJar("Example"),
+			[`/plugins/${published}`]: paperJar("Other", [], 500_000),
+			"/plugins/Local.jar": paperJar("Local"),
+		};
+		const server = panel(files, paperJar("Example", ["Other"]), { limited: 2 });
+		await server.service(store()).deploy("server", "Example");
+		assert.deepEqual(
+			server.downloads.toSorted(),
+			Object.keys(files)
+				.filter((path) => !path.includes(".update"))
+				.toSorted(),
+		);
+		assert.deepEqual(server.waits, [7000, 7000]);
+		assert.ok(server.sent() < 100_000, `${server.sent()} bytes were read`);
+		// Only the staged Example is new: its name doesn't carry a commit that vouches for the content.
+		server.downloads.length = 0;
+		await server.service(store()).deploy("server", "Example");
+		assert.deepEqual(server.downloads, ["/plugins/.update/Example-2.0.jar"]);
+	} finally {
+		rmSync(directory, { recursive: true });
+	}
+});
+
+test("a node without range support is read whole; unreadable jars are named and don't block the delivery", async () => {
+	const server = panel(
+		{ "/plugins/Example-1.0.jar": paperJar("Example"), "/plugins/Other.jar": paperJar("Other", ["Example"]), "/plugins/Broken.jar": null },
+		paperJar("Example"),
+		{ ranges: false },
+	);
+	const { unread } = await server.service().deploy("server", "Example");
+	assert.deepEqual(unread, ["Broken.jar"]);
+	assert.equal(unreadNote(unread), " Load order not checked against 1 unreadable JAR(s): `Broken.jar`.");
+	const looped = panel({ "/plugins/Other.jar": paperJar("Other", ["Example"]) }, paperJar("Example", ["Other"]), { ranges: false });
+	await assert.rejects(looped.service().deploy("server", "Example"), LoadLoopError);
 });
