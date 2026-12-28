@@ -363,8 +363,8 @@ export class PluginDeployment {
 		// A first install loads beside whatever is there, and may itself be replaced by a staged jar of its plugin. An update
 		// takes the place of what is staged for its plugin, and counts too when the installed jar couldn't be read.
 		const others = updates.filter((other) => other.name !== plugin.name);
-		const updated = plugins.some((other) => other.name === plugin.name) ? plugins : [...plugins, plugin];
-		const after = jar.firstInstall ? nextStart([...plugins, plugin], remaining) : nextStart(updated, [plugin, ...others]);
+		const installedPlugins = plugins.some((other) => other.name === plugin.name) ? plugins : [...plugins, plugin];
+		const after = jar.firstInstall ? nextStart([...plugins, plugin], remaining) : nextStart(installedPlugins, [plugin, ...others]);
 		const loop = closedLoop(before, after, plugin);
 		if (loop) throw new LoadLoopError(explainLoop(loop));
 		return unreadNote(unread);

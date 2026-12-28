@@ -395,7 +395,7 @@ test("a jar refused for a load-order loop is reported once, not retried, and doe
 		notifications.filter((text) => !text.startsWith("Deploying")),
 		[
 			"**Example** `1.0` was not delivered to Dev two. It closes a loop. It was uploaded to Dev one. Push the fix, or run `/plugins update` once another plugin's fix is delivered.",
-			"Uploaded **Example** `1.0` to Dev one, Dev two. Not checked against `odd.jar`.",
+			"Uploaded **Example** `1.0` to Dev one, Dev two. Dev one: Not checked against `odd.jar`.",
 		],
 	);
 });
@@ -423,7 +423,7 @@ test("what was not checked on a server that is done is still told after a retry,
 	store.jobs[0].next_attempt = new Date(now).toISOString();
 	await worker.tick();
 	assert.equal(store.jobs[0].status, "refused");
-	assert.match(notifications.at(-1)!, /It was uploaded to Dev one\. Not checked against `odd\.jar`\. Push the fix/);
+	assert.match(notifications.at(-1)!, /It was uploaded to Dev one\. Dev one: Not checked against `odd\.jar`\. Push the fix/);
 	assert.deepEqual(
 		announcements.map((announcement) => announcement.server),
 		["dev-one"],
@@ -452,7 +452,7 @@ test("unread jars are also named when another server's upload fails for good", a
 		store.jobs[0].next_attempt = new Date(now).toISOString();
 		await worker.tick();
 	}
-	assert.match(notifications.at(-1)!, /after 12 attempts\. 1 server\(s\) completed\..* Not checked against `odd\.jar`\.$/);
+	assert.match(notifications.at(-1)!, /after 12 attempts\. 1 server\(s\) completed\..* Dev one: Not checked against `odd\.jar`\.$/);
 });
 
 test("a refusal on one server is still told when another server's upload fails for good", async () => {
@@ -477,6 +477,26 @@ test("a refusal on one server is still told when another server's upload fails f
 	}
 	assert.equal(store.jobs[0].status, "failed");
 	assert.match(notifications.at(-1)!, /^`[^`]+` was not delivered to Dev two\. It closes a loop\. Automatic deployment failed for .* after 12 attempts/);
+});
+
+test("a job queued by the version before, whose refusal was text, still ends with a readable message", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	Object.assign(store.jobs[0], { refused: "was not delivered to Dev two: it closes a loop.", attempts: 11, notified: true, targets: [], source: null });
+	const { service } = fakeService();
+	(service as any).artifact = async () => {
+		throw new Error("HTTP 503");
+	};
+	const notifications: string[] = [];
+	await new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	).tick();
+	assert.match(notifications.at(-1)!, /^Automatic deployment failed for /);
 });
 
 test("retries skip uploads and announcements for servers already completed", async () => {

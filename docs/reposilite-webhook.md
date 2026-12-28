@@ -55,8 +55,8 @@ Paper's update folder as `.update`. This applies to automatic uploads and
 ### Load-order check
 
 Before a Paper plugin is uploaded, by an event or `/plugins update`, the bot works out which plugins
-the server loads at its next start (the JARs in `plugins/`, each replaced by the one in
-`plugins/.update/` with the same plugin name) and refuses a JAR that closes a load-order loop there.
+the server loads at its next start (the JARs in `plugins/`, where one in `plugins/.update/` replaces
+an installed one with the same plugin name) and refuses a JAR that closes a load-order loop there.
 Paper reports such a loop as "Circular plugin loading detected" and sometimes crashes on it. A loop
 that exists without the JAR does not count, so it blocks neither other plugins nor the JAR that
 repairs it. The rules are Paper's, in `src/utils/PluginLoadOrder.ts`. lom-release checks its plugin

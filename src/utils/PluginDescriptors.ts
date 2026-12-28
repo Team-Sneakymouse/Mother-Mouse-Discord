@@ -4,7 +4,7 @@ import { DESCRIPTORS, type DescriptorFile, type PluginDescriptor, parseDescripto
 import { type ReadRange, zipText } from "./ZipEntries.js";
 
 /** Raise when `PluginDescriptor` or its parsing changes, so stored descriptors are read again. */
-const FORMAT = 1;
+const FORMAT = 2;
 /** Far more than the jars of every server together; the oldest go first. */
 const LIMIT = 5000;
 /** Our published jars: the commit in the name makes name and size enough to know the content. */
