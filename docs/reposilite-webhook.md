@@ -82,7 +82,7 @@ through and its message names the JAR. A plugin that Paper won't load, because a
 missing, still counts.
 
 Every request to the panel or Maven that is answered with "too many requests" waits as the answer
-says, for up to three minutes in total.
+says, at most a minute at a time and three minutes in total.
 
 Events are queued and deduplicated by ID in the table `discord_push_tracking.uploads`
 (see [push tracking](push-tracking.md#storage)), so pending work and progress survive a bot
