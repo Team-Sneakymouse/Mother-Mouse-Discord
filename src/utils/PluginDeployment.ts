@@ -432,12 +432,13 @@ export class PluginDeployment {
 			const installed = await this.files(server, "/plugins");
 			const staged = installed.some((file) => !file.is_file && file.name === ".update") ? await this.files(server, UPDATE_FOLDER) : [];
 			firstInstall = !publishedFiles(installed, artifact).length;
-			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes, firstInstall });
 			if (firstInstall) {
 				directory = "/plugins";
-				// Leftover staged copies would replace the new install on the next restart.
+				// Leftover staged copies would replace the new install on the next restart. They are deleted below.
 				staleStaged = publishedFiles(staged, artifact);
 			}
+			const waiting = staged.filter((file) => !staleStaged.includes(file.name));
+			unread = await this.checkLoadOrder(server, installed, waiting, { name: artifact.filename, bytes, firstInstall });
 		}
 		await this.ensureDirectory(server, directory);
 		const signed = await this.api<{ attributes: { url: string } }>(`/servers/${encodeURIComponent(server)}/files/upload`);
