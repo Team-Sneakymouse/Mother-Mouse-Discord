@@ -31,7 +31,9 @@ for (const { name, plugins, links, loop } of shared.cases) {
 				set.filter((plugin) => plugin !== last),
 				last,
 			);
-			assert.deepEqual(closed && [...closed.plugins].sort(), loop?.includes(last.name) ? [...loop].sort() : undefined, last.name);
+			// The same plugins in the same direction, whichever comes first.
+			const rotated = closed && [...closed.plugins, ...closed.plugins].slice(closed.plugins.indexOf(loop?.[0] ?? "")).slice(0, closed.plugins.length);
+			assert.deepEqual(rotated, loop?.includes(last.name) ? loop : undefined, last.name);
 		}
 	});
 }

@@ -187,7 +187,7 @@ export class ReposiliteWorker {
 						job,
 						"failure",
 						// The refusal comes first: a tracked push shows only the first 600 characters.
-						`${job.refused ? `The JAR ${job.refused} ` : ""}Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
+						`${job.refused ? `The JAR ${job.refused} ` : ""}Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.${unreadNote(job.unread ?? [], job.payload.path.split("/").at(-1)!)}`,
 					);
 				}
 			} else if (job.notified) {

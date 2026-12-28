@@ -123,6 +123,10 @@
 						"    Beta:",
 						"      load: AFTER",
 						"      required: false",
+						"      join-classpath: true",
+						"    Gamma:",
+						"      load: BEFORE",
+						"      required: false",
 						"      join-classpath: true"
 					]
 				},
@@ -142,17 +146,7 @@
 				},
 				{
 					"file": "paper-plugin.yml",
-					"text": [
-						"name: Gamma",
-						"main: com.example.Main",
-						"version: '1'",
-						"dependencies:",
-						"  server:",
-						"    Alpha:",
-						"      load: AFTER",
-						"      required: false",
-						"      join-classpath: true"
-					]
+					"text": ["name: Gamma", "main: com.example.Main", "version: '1'"]
 				}
 			],
 			"links": ["Alpha > Gamma", "Beta > Alpha", "Gamma > Beta"],

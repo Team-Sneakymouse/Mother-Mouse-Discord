@@ -66,6 +66,7 @@ export async function zipText(read: ReadRange, size: number, names: string[]): P
 	if (header.length < 30 || view.getUint32(0, true) !== 0x04034b50) throw new Error("Corrupt zip entry");
 	// The local header's extra field may differ in length from the directory's.
 	const start = entry.offset + 30 + view.getUint16(26, true) + view.getUint16(28, true);
+	if (entry.compressed > MAX_TEXT) throw new Error("Zip entry is too large");
 	const data = await part(start, start + entry.compressed);
 	if (data.length !== entry.compressed) throw new Error("Corrupt zip entry");
 	if (entry.method !== 0 && entry.method !== 8) throw new Error("Unsupported zip compression");

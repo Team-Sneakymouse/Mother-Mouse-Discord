@@ -403,9 +403,10 @@ test("a jar refused for a load-order loop is reported once, not retried, and doe
 test("unread jars of a server that is done are still named after a retry, also beside a refusal", async () => {
 	const store = memoryStore();
 	await store.accept(event);
-	const { service } = fakeService();
+	const { service, calls, announcements } = fakeService();
 	let attempt = 0;
-	service.deploy = async (server, id) => {
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
 		if (server === "dev-one") return { id, version: "1.0", unread: ["odd.jar"] };
 		throw ++attempt === 1 ? new Error("Upload failed") : new LoadLoopError("it closes a loop.");
 	};
@@ -423,6 +424,35 @@ test("unread jars of a server that is done are still named after a retry, also b
 	await worker.tick();
 	assert.equal(store.jobs[0].status, "refused");
 	assert.match(notifications.at(-1)!, /It was uploaded to Dev one\. Load order not checked against 1 unreadable JAR\(s\): `odd\.jar`\. Push the fix/);
+	assert.deepEqual(
+		announcements.map((announcement) => announcement.server),
+		["dev-one"],
+	);
+});
+
+test("unread jars are also named when another server's upload fails for good", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service, calls } = fakeService();
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
+		if (server === "dev-one") return { id, version: "1.0", unread: ["odd.jar"] };
+		throw new Error("Upload failed");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	for (let attempt = 0; attempt < 12; attempt++) {
+		store.jobs[0].next_attempt = new Date(now).toISOString();
+		await worker.tick();
+	}
+	assert.match(notifications.at(-1)!, /after 12 attempts\. 1 server\(s\) completed\..* unreadable JAR\(s\): `odd\.jar`\.$/);
 });
 
 test("a refusal on one server is still told when another server's upload fails for good", async () => {

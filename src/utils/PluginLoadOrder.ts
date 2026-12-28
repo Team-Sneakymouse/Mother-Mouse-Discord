@@ -46,7 +46,7 @@ export function parseDescriptor(file: DescriptorFile, text: string): PluginDescr
 			uses: [...names("depend"), ...names("softdepend")],
 		};
 	}
-	const dependencies = Object.entries(record(record(yaml.dependencies).server)).map(([plugin, value]) => ({ plugin, ...record(value) }) as DependencyEntry);
+	const dependencies = Object.entries(record(record(yaml.dependencies).server)).map(([plugin, value]) => ({ ...record(value), plugin }) as DependencyEntry);
 	const ordered = (load: string): Link[] =>
 		dependencies.filter((entry) => String(entry.load).toUpperCase() === load).map(({ plugin }) => ({ plugin, setting: `load: ${load}` }));
 	return {
