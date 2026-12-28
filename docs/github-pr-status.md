@@ -73,31 +73,36 @@ row of that PR in each of them; older messages stay as they are.
 | Event | Effect on the row |
 |---|---|
 | `pull_request`: closed, reopened, converted to draft, ready for review, edited, new commits | Title, `[DRAFT]` prefix and button follow the live state, as in [Refreshing a digest message](#refreshing-a-digest-message) |
-| `check_run` by Greptile (`greptile-apps`), started | Green but disabled **Merge (in review)**; grey is kept for finished PRs |
-| `check_run` by Greptile, completed | The button for the live state and the review's verdict |
-| `issue_comment` by Greptile | The same; the verdict is written about two seconds after the check completed |
+| `pull_request_review` or `issue_comment` with a verdict from our PR reviewer | The button for the live state and the verdict |
 
-When the PR's latest review advises against merging, the button is a red **Merge
-anyway**, which merges like **Merge**. Greptile's check succeeds either way, so the bot
-reads the wording above the findings in its summary comment: "Do not merge", "not safe
-to merge", "Fix … before merging" and similar (`DO_NOT_MERGE`). An unknown wording shows
-**Merge**. The daily digest and manual refresh show the verdict too, at one or two extra
+Our own PR reviewer (kept in LoM Operations) reviews a PR when it is opened, reopened or
+marked ready, and again when a team member comments `/review`. It posts as the GitHub user
+`MotherMouse`, the bot's own account, and starts the text with a marker:
+
+```
+<!-- pr-review {"v":1,"verdict":"block","head":"<40-character commit SHA>"} -->
+```
+
+| Verdict | Meaning | Posted as | Button |
+|---|---|---|---|
+| `block` | At least one critical or major finding | PR review | Red **Merge anyway**, which merges like **Merge** |
+| `pass` | Nothing critical or major | PR review | **Merge** |
+| `incomplete` | The review did not finish | PR review | **Merge** |
+| `skipped` | Usage limit reached, not reviewed | PR comment | **Merge** |
+| `failed` | Reviewer error, not reviewed; `head` is `null` | PR comment | **Merge** |
+
+The latest marker by time wins, across reviews and comments. A marker counts only at the
+very start of a text written by `MotherMouse`; markers with an unknown version or verdict
+are ignored. The daily digest and manual refresh show the verdict too, at two extra
 requests per open PR.
 
-Greptile does not review again after a push, so any commit after the verdict is taken as
-the fix and brings back the green **Merge**. The bot compares the head commit's committer
-date with the last edit of Greptile's comment. A commit made before the verdict, for
-example while the review was running, leaves the button red.
+The reviewer does not review again after a push, so a push counts as the fix: once the PR's
+head differs from the marker's `head`, the button is a green **Merge** again. This includes
+commits pushed while the review was running.
 
-Only a running review disables the button; CI checks do not. Messages
-posted during a review start out blocked. A push that starts another review keeps the
-button blocked until that one ends. GitHub lists no PRs on the check runs of forks, so
-a PR from a fork is not blocked.
-
-Running reviews are kept in memory, from the events alone: fine-grained tokens cannot
-read check runs. If the bot is down when a review ends, the button stays disabled until
-the next event for that PR or a manual refresh. A review counts as running for at most
-30 minutes, so a missed event cannot block a button for good.
+Nothing disables the button of an open PR, neither CI checks nor a review that is still
+running: the reviewer does not report when it starts, so a PR can be merged before its
+verdict arrives.
 
 Posting and editing PR messages runs one task at a time, so simultaneous events,
 clicks and refreshes never overwrite each other. A Merge click is remembered in
@@ -105,8 +110,9 @@ memory, so the PR's other messages also name the Discord user instead of the bot
 GitHub account. If GitHub or Discord fails, the delivery returns 503 and can be
 redelivered by hand.
 
-The organization webhook must have the **Pull requests**, **Check runs** and **Issue
-comments** events enabled.
+The organization webhook must have the **Pull requests**, **Pull request reviews** and
+**Issue comments** events enabled. Without **Pull request reviews**, a verdict shows only
+after the PR's next event, a manual refresh or in the next daily digest.
 
 ## New PR alerts
 

@@ -22,7 +22,7 @@ type Ready = () => Promise<{ tracker: PushTracker; store: PushStore } | undefine
 export type WebhookAlert = (payload: unknown) => { send(): Promise<unknown> } | undefined;
 
 /** Handlers for GitHub events that are not part of push tracking. */
-const ALERT_EVENTS = ["pull_request", "issues", "check_run", "issue_comment"] as const;
+const ALERT_EVENTS = ["pull_request", "issues", "pull_request_review", "issue_comment"] as const;
 export type WebhookAlerts = { [event in (typeof ALERT_EVENTS)[number]]?: WebhookAlert };
 
 /**

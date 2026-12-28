@@ -58,7 +58,7 @@ const pushTracking =
 		? PushTracking(client, server, {
 				pull_request: pullRequestAlert(client, github),
 				issues: issueAlert(client),
-				check_run: reviewAlert(client, github),
+				pull_request_review: reviewAlert(client, github),
 				issue_comment: reviewCommentAlert(client, github),
 			})
 		: undefined;
