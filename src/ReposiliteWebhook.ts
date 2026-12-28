@@ -5,7 +5,18 @@ import express, { type Express } from "express";
 import { z } from "zod";
 import { createGithubApi } from "./GithubPrStatus.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
-import { type Artifact, type ArtifactSource, type Deployment, isProxy, mavenOptions, PluginDeployment, type Server } from "./utils/PluginDeployment.js";
+import {
+	type Artifact,
+	type ArtifactSource,
+	type Deployment,
+	isProxy,
+	LoadLoopError,
+	mavenOptions,
+	PluginDeployment,
+	type Server,
+	unreadNote,
+} from "./utils/PluginDeployment.js";
+import { storedDescriptors } from "./utils/PluginDescriptors.js";
 
 export const DEV_UPDATE_THREAD = "1561330944395313255";
 export const DEV_SCOPE = ["Lords of Minecraft", "Dev Server"];
@@ -40,6 +51,10 @@ export type WebhookJob = {
 	completed: string[];
 	notified: boolean;
 	last_error: string;
+	/** Which servers refused the jar for a load-order loop at the last attempt, and why. */
+	refused?: string;
+	/** Jars that could not be read for the load-order check on the completed servers. */
+	unread?: string[];
 	message_id?: string;
 	/** GitHub origin of the uploaded artifact; null when its POM has none. Undefined until resolved. */
 	source?: ArtifactSource | null;
@@ -171,7 +186,8 @@ export class ReposiliteWorker {
 					await this.report(
 						job,
 						"failure",
-						`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
+						// The refusal comes first: a tracked push shows only the first 600 characters.
+						`${job.refused ? `The JAR ${job.refused} ` : ""}Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.${unreadNote(job.unread ?? [], job.payload.path.split("/").at(-1)!)}`,
 					);
 				}
 			} else if (job.notified) {
@@ -240,6 +256,9 @@ export class ReposiliteWorker {
 		}
 		const subject = await this.subject(job);
 		const failures: string[] = [];
+		/** Servers that refuse the jar, by reason. Not retried: a waiting job would hold back the push that repairs it. */
+		const refused = new Map<string, string[]>();
+		const unread = new Set<string>(job.unread);
 		for (const server of job.targets) {
 			if (job.completed.includes(server.identifier)) continue;
 			const release = acquireDeploymentLock(server.identifier);
@@ -252,27 +271,47 @@ export class ReposiliteWorker {
 				try {
 					deployed = await service.deploy(server.identifier, uploaded.id, { version: uploaded.version, scope: server.scope });
 				} catch (error) {
+					if (error instanceof LoadLoopError) {
+						refused.set(error.reason, [...(refused.get(error.reason) ?? []), server.name]);
+						continue;
+					}
 					failures.push(`${server.name}: ${error instanceof Error ? error.message : "Unexpected error"}`);
 					continue;
 				}
+				for (const name of deployed.unread) unread.add(name);
 				try {
 					await service.announceUpdate(server.identifier, { ...deployed, subject });
 				} catch {
 					console.error(`Reposilite: update announcement failed for ${server.name}; deployment processing continues`);
 				}
 				job.completed.push(server.identifier);
-				await this.store.update(job.id, { completed: job.completed });
+				await this.store.update(job.id, { completed: job.completed, unread: [...unread] });
 			} finally {
 				release();
 			}
 		}
+		const reasons = [...refused].map(([reason, servers]) => `was not delivered to ${servers.join(", ")}: ${reason}`).join(" It ");
+		if (reasons !== (job.refused ?? "")) {
+			job.refused = reasons;
+			await this.store.update(job.id, { refused: reasons });
+		}
 		if (failures.length) throw new Error(failures.join("; "));
+		if (refused.size) {
+			await this.store.update(job.id, { status: "refused", last_error: reasons });
+			const delivered = job.targets.filter((server) => job.completed.includes(server.identifier)).map((server) => server.name);
+			await this.report(
+				job,
+				"failure",
+				`**${uploaded.id}** \`${uploaded.version}\` ${reasons}${delivered.length ? ` It was uploaded to ${delivered.join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}` : ""} Push the fix, or run \`/plugins update\` once another plugin's fix is delivered.`,
+			);
+			return;
+		}
 		await this.store.update(job.id, { status: "completed", last_error: "" });
 		await this.report(
 			job,
 			job.targets.length ? "success" : "skipped",
 			job.targets.length
-				? `Uploaded **${uploaded.id}** \`${uploaded.version}\` to ${job.targets.map((server) => server.name).join(", ")}.`
+				? `Uploaded **${uploaded.id}** \`${uploaded.version}\` to ${job.targets.map((server) => server.name).join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}`
 				: `Skipped **${uploaded.id}** \`${uploaded.version}\`: no matching servers.`,
 		);
 	}
@@ -381,7 +420,7 @@ export default function ReposiliteWebhook(client: Client, server: Express, track
 				app = process.env.PELICAN_APPLICATION_KEY,
 				key = process.env.PELICAN_CLIENT_KEY;
 			if (!host || !app || !key) throw new Error("Pelican API credentials are missing");
-			return new PluginDeployment(host, app, key, fetch, mavenOptions(process.env));
+			return new PluginDeployment(host, app, key, fetch, mavenOptions(process.env), storedDescriptors);
 		},
 		createDevUpdateNotifier(client, store),
 		Date.now,

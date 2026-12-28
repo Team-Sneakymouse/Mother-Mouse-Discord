@@ -16,7 +16,7 @@ import {
 	uploadedArtifact,
 	type WebhookJob,
 } from "../src/ReposiliteWebhook.ts";
-import { PluginDeployment } from "../src/utils/PluginDeployment.ts";
+import { LoadLoopError, PluginDeployment } from "../src/utils/PluginDeployment.ts";
 import { acquireDeploymentLock } from "../src/utils/DeploymentLock.ts";
 
 const event: UploadEvent = {
@@ -76,7 +76,7 @@ function fakeService() {
 		},
 		async deploy(server: string, id: string, options: unknown) {
 			calls.push({ server, id, options });
-			return { id, version: "1.0" };
+			return { id, version: "1.0", unread: [] as string[] };
 		},
 		async announceUpdate(server: string, artifact: { id: string; version: string }) {
 			assert.equal(calls.at(-1)?.server, server);
@@ -363,6 +363,122 @@ test("missing POM is retried later and unsupported deployment properties are ign
 	assert.equal(ignored.jobs[0].status, "ignored");
 });
 
+test("a jar refused for a load-order loop is reported once, not retried, and doesn't hold back the next upload", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	await store.accept({ ...event, id: "0b0f6a52-5d5e-4c0c-8f0e-2f6f7a1d9c11" });
+	const { service, calls, announcements } = fakeService();
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
+		if (calls.length === 2) throw new LoadLoopError("it closes a loop.");
+		return { id, version: "1.0", unread: calls.length === 3 ? ["odd.jar"] : [] };
+	};
+	const notifications: string[] = [];
+	await new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	).tick();
+	assert.deepEqual(
+		store.jobs.map(({ status, attempts }) => ({ status, attempts })),
+		[
+			{ status: "refused", attempts: 0 },
+			{ status: "completed", attempts: 0 },
+		],
+	);
+	assert.equal(store.jobs[0].last_error, "was not delivered to Dev two: it closes a loop.");
+	assert.equal(announcements.length, 3);
+	assert.deepEqual(
+		notifications.filter((text) => !text.startsWith("Deploying")),
+		[
+			"**Example** `1.0` was not delivered to Dev two: it closes a loop. It was uploaded to Dev one. Push the fix, or run `/plugins update` once another plugin's fix is delivered.",
+			"Uploaded **Example** `1.0` to Dev one, Dev two. Load order not checked against 1 unreadable JAR(s): `odd.jar`.",
+		],
+	);
+});
+
+test("unread jars of a server that is done are still named after a retry, also beside a refusal", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service, calls, announcements } = fakeService();
+	let attempt = 0;
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
+		if (server === "dev-one") return { id, version: "1.0", unread: ["odd.jar"] };
+		throw ++attempt === 1 ? new Error("Upload failed") : new LoadLoopError("it closes a loop.");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	await worker.tick();
+	store.jobs[0].next_attempt = new Date(now).toISOString();
+	await worker.tick();
+	assert.equal(store.jobs[0].status, "refused");
+	assert.match(notifications.at(-1)!, /It was uploaded to Dev one\. Load order not checked against 1 unreadable JAR\(s\): `odd\.jar`\. Push the fix/);
+	assert.deepEqual(
+		announcements.map((announcement) => announcement.server),
+		["dev-one"],
+	);
+});
+
+test("unread jars are also named when another server's upload fails for good", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service, calls } = fakeService();
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
+		if (server === "dev-one") return { id, version: "1.0", unread: ["odd.jar"] };
+		throw new Error("Upload failed");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	for (let attempt = 0; attempt < 12; attempt++) {
+		store.jobs[0].next_attempt = new Date(now).toISOString();
+		await worker.tick();
+	}
+	assert.match(notifications.at(-1)!, /after 12 attempts\. 1 server\(s\) completed\..* unreadable JAR\(s\): `odd\.jar`\.$/);
+});
+
+test("a refusal on one server is still told when another server's upload fails for good", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service } = fakeService();
+	service.deploy = async (server) => {
+		throw server === "dev-one" ? new Error("Upload failed") : new LoadLoopError("it closes a loop.");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	for (let attempt = 0; attempt < 12; attempt++) {
+		store.jobs[0].next_attempt = new Date(now).toISOString();
+		await worker.tick();
+	}
+	assert.equal(store.jobs[0].status, "failed");
+	assert.match(notifications.at(-1)!, /^The JAR was not delivered to Dev two: it closes a loop\. Automatic deployment failed for .* after 12 attempts/);
+});
+
 test("retries skip uploads and announcements for servers already completed", async () => {
 	const store = memoryStore();
 	await store.accept(event);
@@ -371,7 +487,7 @@ test("retries skip uploads and announcements for servers already completed", asy
 	service.deploy = async (server, id, options) => {
 		calls.push({ server, id, options });
 		if (server === "dev-two" && fail) throw new Error("Upload failed");
-		return { id, version: "1.0" };
+		return { id, version: "1.0", unread: [] as string[] };
 	};
 	await new ReposiliteWorker(
 		store,
@@ -451,7 +567,7 @@ test("one tick works through the queue in acceptance order and stops at a job wa
 	service.deploy = async (server, id, options) => {
 		if (id === "Broken" && broken) throw new Error("Upload failed");
 		calls.push({ server, id, options });
-		return { id, version: "1.0" };
+		return { id, version: "1.0", unread: [] as string[] };
 	};
 	const worker = new ReposiliteWorker(
 		store,
@@ -639,7 +755,7 @@ test("each uploaded version gets one thread message edited across retries and ne
 	service.deploy = async (server, id, options) => {
 		calls.push({ server, id, options });
 		if (server === "dev-two" && fail) throw new Error("Upload failed");
-		return { id, version: "1.0" };
+		return { id, version: "1.0", unread: [] as string[] };
 	};
 	await new ReposiliteWorker(
 		store,

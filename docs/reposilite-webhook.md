@@ -52,6 +52,35 @@ upload. Installed Paper JARs remain for Paper's update mechanism. Configure
 Paper's update folder as `.update`. This applies to automatic uploads and
 `/plugins update` alike. No server is restarted.
 
+### Load-order check
+
+Before a Paper plugin is uploaded, by an event or `/plugins update`, the bot works out which plugins
+the server loads at its next start (the JARs in `plugins/`, each replaced by the one in
+`plugins/.update/` with the same plugin name) and refuses a JAR that closes a load-order loop there.
+Paper reports such a loop as "Circular plugin loading detected" and sometimes crashes on it. A loop
+that exists without the JAR does not count, so it blocks neither other plugins nor the JAR that
+repairs it. The rules are Paper's, in `src/utils/PluginLoadOrder.ts`. lom-release checks its plugin
+set by the same rules; both run the cases in `load-order-cases.json`, so change both copies together.
+
+A refusal names the loop, the link that closes it and the usual fix, for example:
+
+> **sneakyfoo** `2026.12.28-0123456789ab` was not delivered to Dev Main: it closes a plugin
+> load-order loop: SneakyFoo → SneakyBar → MagicSpells → SneakyFoo (each waits for the next). The
+> closing link is `SneakyBar` with `load: BEFORE` in SneakyFoo's `paper-plugin.yml`. Usual fix:
+> `load: OMIT` with `join-classpath: true` there. Push the fix, or run `/plugins update` once another
+> plugin's fix is delivered.
+
+A refused event ends with the status `refused` and is not retried, so the push that repairs it is
+not held up. Other servers still get the JAR. Only when an upload to another server failed is the
+event retried, and then the refusing server is checked again: it takes the JAR if the loop is gone.
+
+The bot reads only the descriptor out of each JAR on the server, with range requests, and remembers it
+in `share/plugin-descriptors.json`, so a delivery only reads JARs that are new. The first delivery to
+a server reads all of them and may wait for the panel's rate limit. The check takes at most
+five minutes. A JAR that can't be read in that time, or at all, is left out of it: the delivery goes
+through and its message names the JAR. A plugin that won't load because a required plugin is missing
+still counts.
+
 Events are queued and deduplicated by ID in the table `discord_push_tracking.uploads`
 (see [push tracking](push-tracking.md#storage)), so pending work and progress survive a bot
 restart; an upload that was interrupted is repeated. Accepted events receive 202;
