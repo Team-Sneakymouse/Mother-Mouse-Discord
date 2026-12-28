@@ -34,6 +34,8 @@ type Listing<T> = { data: { attributes: T }[]; meta?: { pagination?: { current_p
 type RemoteFile = { name: string; is_file: boolean; size: number; modified_at?: string };
 /** Milliseconds a request waits in total while the host answers "too many requests". */
 const RATE_LIMIT_WAIT = 180_000;
+/** Milliseconds the load-order check may take; meanwhile the server's lock is held and later uploads wait. */
+const CHECK_LIMIT = 300_000;
 
 /** The jar was not delivered, and trying again gives the same answer until a jar changes. */
 export class LoadLoopError extends Error {
@@ -130,9 +132,10 @@ function publishedFiles(files: RemoteFile[], artifact: Artifact): string[] {
 /** `unread` names the jars whose load order could not be checked. */
 export type Deployment = Artifact & { firstInstall: boolean; unread: string[] };
 
-/** A sentence about the jars the load-order check had to leave out, or nothing. */
-export function unreadNote(unread: string[]): string {
+/** A sentence about the jars the load-order check had to leave out, or nothing. `jar` is the delivered one. */
+export function unreadNote(unread: string[], jar: string): string {
 	if (!unread.length) return "";
+	if (unread.includes(jar)) return " Its load order was not checked: its plugin descriptor can't be read.";
 	const names = unread
 		.slice(0, 3)
 		.map((name) => `\`${name}\``)
@@ -157,6 +160,7 @@ export class PluginDeployment {
 		maven: MavenOptions = {},
 		private descriptors: DescriptorStore = new DescriptorStore(),
 		private sleep: (ms: number) => Promise<unknown> = setTimeout,
+		private checkLimit = CHECK_LIMIT,
 	) {
 		const url = new URL(host);
 		if (url.protocol !== "https:") throw new Error("PELICAN_API_HOST must use HTTPS");
@@ -307,7 +311,7 @@ export class PluginDeployment {
 
 	/**
 	 * Refuses a Paper plugin that closes a load-order loop among the plugins of the server's next start. Returns the jars
-	 * that could not be read: they are left out of the check instead of blocking every delivery to the server.
+	 * that could not be read, in time or at all: they are left out of the check instead of blocking every delivery.
 	 */
 	private async checkLoadOrder(server: string, installed: RemoteFile[], staged: RemoteFile[], jar: { name: string; bytes: Uint8Array }): Promise<string[]> {
 		let plugin: PluginDescriptor | null;
@@ -319,17 +323,22 @@ export class PluginDeployment {
 		if (!plugin) return [jar.name];
 		this.descriptors.set({ name: jar.name, size: jar.bytes.length }, plugin);
 		const unread: string[] = [];
+		const limit = AbortSignal.timeout(this.checkLimit);
+		const expired = new Promise<never>((_, reject) => limit.addEventListener("abort", () => reject(limit.reason), { once: true }));
+		expired.catch(() => {});
+		const read = (directory: string, file: RemoteFile) =>
+			limit.aborted && this.descriptors.get(file) === undefined ? expired : Promise.race([this.remoteDescriptor(server, directory, file), expired]);
 		const readAll = async (directory: string, files: RemoteFile[]): Promise<PluginDescriptor[]> => {
 			const jars = files.filter((file) => file.is_file && file.name.endsWith(".jar"));
 			const found: (PluginDescriptor | null)[] = [];
 			for (let offset = 0; offset < jars.length; offset += 5) {
-				const read = jars.slice(offset, offset + 5).map((file) =>
-					this.remoteDescriptor(server, directory, file).catch(() => {
+				const batch = jars.slice(offset, offset + 5).map((file) =>
+					read(directory, file).catch(() => {
 						unread.push(file.name);
 						return null;
 					}),
 				);
-				found.push(...(await Promise.all(read)));
+				found.push(...(await Promise.all(batch)));
 			}
 			return found.filter((descriptor) => descriptor !== null);
 		};

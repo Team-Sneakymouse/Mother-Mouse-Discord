@@ -400,6 +400,30 @@ test("a jar refused for a load-order loop is reported once, not retried, and doe
 	);
 });
 
+test("a refusal on one server is still told when another server's upload fails for good", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	const { service } = fakeService();
+	service.deploy = async (server) => {
+		throw server === "dev-one" ? new Error("Upload failed") : new LoadLoopError("it closes a loop.");
+	};
+	const notifications: string[] = [];
+	const worker = new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	);
+	for (let attempt = 0; attempt < 12; attempt++) {
+		store.jobs[0].next_attempt = new Date(now).toISOString();
+		await worker.tick();
+	}
+	assert.equal(store.jobs[0].status, "failed");
+	assert.match(notifications.at(-1)!, /failed for .* after 12 attempts.* It also was not delivered to Dev two: it closes a loop\./);
+});
+
 test("retries skip uploads and announcements for servers already completed", async () => {
 	const store = memoryStore();
 	await store.accept(event);

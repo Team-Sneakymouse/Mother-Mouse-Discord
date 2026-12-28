@@ -75,8 +75,10 @@ not held up. Other servers still get the JAR.
 
 The bot reads only the descriptor out of each JAR on the server, with range requests, and remembers it
 in `share/plugin-descriptors.json`, so a delivery only reads JARs that are new. The first delivery to
-a server reads all of them and may wait for the panel's rate limit. A JAR that can't be read is left
-out of the check: the delivery goes through and its message names the JAR.
+a server reads all of them and may wait for the panel's rate limit. The check takes at most
+five minutes. A JAR that can't be read in that time, or at all, is left out of it: the delivery goes
+through and its message names the JAR. A plugin that won't load because a required plugin is missing
+still counts.
 
 Events are queued and deduplicated by ID in the table `discord_push_tracking.uploads`
 (see [push tracking](push-tracking.md#storage)), so pending work and progress survive a bot

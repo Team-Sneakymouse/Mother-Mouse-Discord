@@ -51,6 +51,8 @@ export type WebhookJob = {
 	completed: string[];
 	notified: boolean;
 	last_error: string;
+	/** Which servers refused the jar for a load-order loop at the last attempt, and why. */
+	refused?: string;
 	message_id?: string;
 	/** GitHub origin of the uploaded artifact; null when its POM has none. Undefined until resolved. */
 	source?: ArtifactSource | null;
@@ -182,7 +184,7 @@ export class ReposiliteWorker {
 					await this.report(
 						job,
 						"failure",
-						`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
+						`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.${job.refused ? ` It also ${job.refused}` : ""}`,
 					);
 				}
 			} else if (job.notified) {
@@ -285,9 +287,13 @@ export class ReposiliteWorker {
 				release();
 			}
 		}
+		const reasons = [...refused].map(([reason, servers]) => `was not delivered to ${servers.join(", ")}: ${reason}`).join(" It ");
+		if (reasons !== (job.refused ?? "")) {
+			job.refused = reasons;
+			await this.store.update(job.id, { refused: reasons });
+		}
 		if (failures.length) throw new Error(failures.join("; "));
 		if (refused.size) {
-			const reasons = [...refused].map(([reason, servers]) => `was not delivered to ${servers.join(", ")}: ${reason}`).join(" It ");
 			await this.store.update(job.id, { status: "refused", last_error: reasons });
 			const delivered = job.targets.filter((server) => job.completed.includes(server.identifier)).map((server) => server.name);
 			await this.report(
@@ -302,7 +308,7 @@ export class ReposiliteWorker {
 			job,
 			job.targets.length ? "success" : "skipped",
 			job.targets.length
-				? `Uploaded **${uploaded.id}** \`${uploaded.version}\` to ${job.targets.map((server) => server.name).join(", ")}.${unreadNote([...unread])}`
+				? `Uploaded **${uploaded.id}** \`${uploaded.version}\` to ${job.targets.map((server) => server.name).join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}`
 				: `Skipped **${uploaded.id}** \`${uploaded.version}\`: no matching servers.`,
 		);
 	}

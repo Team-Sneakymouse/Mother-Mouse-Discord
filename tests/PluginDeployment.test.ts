@@ -582,7 +582,7 @@ const paperJar = (name: string, before: string[] = [], padding = 0) =>
 	);
 
 /** A panel whose server holds these jars, with Example 2.0 on Maven. `ranges: false` is a node that always sends whole files. */
-function panel(files: Record<string, Uint8Array | null>, example: Uint8Array, { ranges = true, limited = 0 } = {}) {
+function panel(files: Record<string, Uint8Array | null>, example: Uint8Array, { ranges = true, limited = 0, hanging = "" } = {}) {
 	const downloads: string[] = [];
 	const waits: number[] = [];
 	let sent = 0;
@@ -607,6 +607,7 @@ function panel(files: Record<string, Uint8Array | null>, example: Uint8Array, { 
 		if (url.pathname.endsWith("/files/download")) {
 			if (limited-- > 0) return new Response(null, { status: 429, headers: { "Retry-After": "7" } });
 			downloads.push(url.searchParams.get("file")!);
+			if (hanging && url.searchParams.get("file")!.startsWith(hanging)) return new Promise(() => {});
 			return Response.json({ attributes: { url: `https://wings.example/download/file?path=${encodeURIComponent(url.searchParams.get("file")!)}` } });
 		}
 		if (url.pathname === "/download/file") {
@@ -631,10 +632,19 @@ function panel(files: Record<string, Uint8Array | null>, example: Uint8Array, { 
 		}
 		throw new Error(`Unexpected request ${url}`);
 	};
-	const service = (store = new DescriptorStore()) =>
-		new PluginDeployment("https://panel.example/api", "application", "client", request, {}, store, async (ms) => {
-			waits.push(ms);
-		});
+	const service = (store = new DescriptorStore(), limit?: number) =>
+		new PluginDeployment(
+			"https://panel.example/api",
+			"application",
+			"client",
+			request,
+			{},
+			store,
+			async (ms) => {
+				waits.push(ms);
+			},
+			limit,
+		);
 	return { service, files, downloads, waits, sent: () => sent };
 }
 
@@ -704,7 +714,24 @@ test("a node without range support is read whole; unreadable jars are named and 
 	);
 	const { unread } = await server.service().deploy("server", "Example");
 	assert.deepEqual(unread, ["Broken.jar"]);
-	assert.equal(unreadNote(unread), " Load order not checked against 1 unreadable JAR(s): `Broken.jar`.");
+	assert.equal(unreadNote(unread, "Example-2.0.jar"), " Load order not checked against 1 unreadable JAR(s): `Broken.jar`.");
 	const looped = panel({ "/plugins/Other.jar": paperJar("Other", ["Example"]) }, paperJar("Example", ["Other"]), { ranges: false });
 	await assert.rejects(looped.service().deploy("server", "Example"), LoadLoopError);
+});
+
+test("the check ends at its time limit: what it read still counts, and the rest is not asked for", async () => {
+	const files: Record<string, Uint8Array> = { "/plugins/A-Other.jar": paperJar("Other", ["Example"]), "/plugins/B-1.jar": paperJar("B1") };
+	for (let i = 0; i < 20; i++) files[`/plugins/Hang-${i}.jar`] = paperJar(`Hang${i}`);
+	const server = panel(files, paperJar("Example"), { hanging: "/plugins/Hang" });
+	const { unread } = await server.service(undefined, 100).deploy("server", "Example");
+	assert.equal(unread.length, 20);
+	assert.equal(server.downloads.length, 5);
+	const looped = panel({ ...files }, paperJar("Example", ["Other"]), { hanging: "/plugins/Hang" });
+	await assert.rejects(looped.service(undefined, 100).deploy("server", "Example"), LoadLoopError);
+});
+
+test("a delivered jar whose own descriptor can't be read is said to be unchecked", async () => {
+	const { service } = setup();
+	const { unread } = await service.deploy("server", "Example");
+	assert.equal(unreadNote(unread, "Example-2.0.jar"), " Its load order was not checked: its plugin descriptor can't be read.");
 });

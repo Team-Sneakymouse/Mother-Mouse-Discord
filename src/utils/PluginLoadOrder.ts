@@ -60,7 +60,10 @@ export function parseDescriptor(file: DescriptorFile, text: string): PluginDescr
 }
 type DependencyEntry = { plugin: string; load?: unknown; "join-classpath"?: unknown };
 
-/** Who waits for whom when exactly these plugins load. Of two plugins with one name the later counts, as in Paper. */
+/**
+ * Who waits for whom when exactly these plugins load. Two jars with one plugin name both count, as in Paper. Unlike in
+ * Paper, so does a plugin that won't load because a required plugin is missing.
+ */
 export function orderLinks(plugins: PluginDescriptor[]): OrderLink[] {
 	const named = new Map(plugins.map((plugin) => [plugin.name, plugin]));
 	const installed = new Map(named);
@@ -69,7 +72,7 @@ export function orderLinks(plugins: PluginDescriptor[]): OrderLink[] {
 	const add = (from: string, to: string, by: PluginDescriptor, target: string, setting: string) => {
 		if (from !== to) links.push({ from, to, by, target, setting });
 	};
-	for (const plugin of named.values()) {
+	for (const plugin of plugins) {
 		for (const { plugin: target, setting } of plugin.after) {
 			const other = installed.get(target);
 			if (!other) continue;

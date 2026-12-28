@@ -61,6 +61,14 @@ test("the explanation names the loop, the closing link and the fix; long loops a
 	assert.equal(describeLoop([..."ABCDEFGHIJKL"]), "A → B → C → D → E → … 4 more … → J → K → L → A");
 });
 
+test("two jars with one plugin name both count", () => {
+	const set = [paper("Foo", { Bar: "BEFORE" }), paper("Foo"), paper("Bar")];
+	assert.deepEqual(
+		orderLinks(set).map(({ from, to }) => `${from} > ${to}`),
+		["Foo > Bar"],
+	);
+});
+
 test("a descriptor without a name is refused", () => {
 	assert.throws(() => parseDescriptor("plugin.yml", "main: x"), /no name/);
 });

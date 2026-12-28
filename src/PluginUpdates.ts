@@ -197,7 +197,7 @@ export class PluginUpdatesController {
 				await message.edit(renderState(state, [], [], `Uploading **${id}** (${state.completed.length}/${state.selected.length} completed)…`));
 				try {
 					const { unread } = await service.deploy(server, id, { version });
-					if (unread.length) await this.error(interaction, new Error(`${id} was uploaded.${unreadNote(unread)}`));
+					if (unread.length) await this.error(interaction, new Error(`${id} was uploaded.${unreadNote(unread, `${id}-${version}.jar`)}`));
 				} catch (error) {
 					await this.error(interaction, new Error(`${id}: ${error instanceof Error ? error.message : "Unexpected error"}`));
 					continue;
