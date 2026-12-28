@@ -329,7 +329,7 @@ export class PluginDeployment {
 		} catch {
 			plugin = null;
 		}
-		if (!plugin) return "Its load order was not checked: its plugin descriptor can't be read.";
+		if (!plugin) return "The JAR's own load order was not checked: its plugin descriptor can't be read.";
 		this.descriptors.set({ name: jar.name, size: jar.bytes.length }, plugin);
 		const unread: string[] = [];
 		const limit = AbortSignal.timeout(this.checkLimit);

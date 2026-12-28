@@ -756,5 +756,5 @@ test("the check ends at its time limit: what it read still counts, and the rest 
 test("a delivered jar whose own descriptor can't be read is said to be unchecked", async () => {
 	const { service } = setup();
 	const { unchecked } = await service.deploy("server", "Example");
-	assert.equal(unchecked, "Its load order was not checked: its plugin descriptor can't be read.");
+	assert.equal(unchecked, "The JAR's own load order was not checked: its plugin descriptor can't be read.");
 });

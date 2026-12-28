@@ -278,7 +278,7 @@ export class ReposiliteWorker {
 		const failures: string[] = [];
 		// Not retried by itself: a waiting job would hold back the push that repairs the loop.
 		const refusals: ServerNote[] = [];
-		const unchecked = [...(job.unchecked ?? [])];
+		job.unchecked ??= [];
 		for (const server of job.targets) {
 			if (job.completed.includes(server.identifier)) continue;
 			const release = acquireDeploymentLock(server.identifier);
@@ -298,14 +298,14 @@ export class ReposiliteWorker {
 					failures.push(`${server.name}: ${error instanceof Error ? error.message : "Unexpected error"}`);
 					continue;
 				}
-				if (deployed.unchecked) unchecked.push({ server: server.name, text: deployed.unchecked });
+				if (deployed.unchecked) job.unchecked.push({ server: server.name, text: deployed.unchecked });
 				try {
 					await service.announceUpdate(server.identifier, { ...deployed, subject });
 				} catch {
 					console.error(`Reposilite: update announcement failed for ${server.name}; deployment processing continues`);
 				}
 				job.completed.push(server.identifier);
-				await this.store.update(job.id, { completed: job.completed, unchecked });
+				await this.store.update(job.id, { completed: job.completed, unchecked: job.unchecked });
 			} finally {
 				release();
 			}
@@ -326,7 +326,7 @@ export class ReposiliteWorker {
 				[
 					text,
 					delivered.length ? `It was uploaded to ${delivered.join(", ")}.` : "",
-					uncheckedText(unchecked),
+					uncheckedText(job.unchecked),
 					"Push the fix, or run `/plugins update` once another plugin's fix is delivered.",
 				]
 					.filter(Boolean)
@@ -339,7 +339,7 @@ export class ReposiliteWorker {
 			job,
 			job.targets.length ? "success" : "skipped",
 			job.targets.length
-				? [`Uploaded ${name} to ${job.targets.map((server) => server.name).join(", ")}.`, uncheckedText(unchecked)].filter(Boolean).join(" ")
+				? [`Uploaded ${name} to ${job.targets.map((server) => server.name).join(", ")}.`, uncheckedText(job.unchecked)].filter(Boolean).join(" ")
 				: `Skipped **${uploaded.id}** \`${uploaded.version}\`: no matching servers.`,
 		);
 	}

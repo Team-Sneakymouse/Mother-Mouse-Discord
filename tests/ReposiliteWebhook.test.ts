@@ -455,6 +455,29 @@ test("unread jars are also named when another server's upload fails for good", a
 	assert.match(notifications.at(-1)!, /after 12 attempts\. 1 server\(s\) completed\..* Dev one: Not checked against `odd\.jar`\.$/);
 });
 
+test("what the last attempt found out is in the final message", async () => {
+	const store = memoryStore();
+	await store.accept(event);
+	Object.assign(store.jobs[0], { attempts: 11, next_attempt: new Date(now).toISOString() });
+	const { service, calls } = fakeService();
+	service.deploy = async (server, id, options) => {
+		calls.push({ server, id, options });
+		if (server === "dev-one") return { id, version: "1.0", unchecked: "Not checked against `odd.jar`." };
+		throw new Error("Upload failed");
+	};
+	const notifications: string[] = [];
+	await new ReposiliteWorker(
+		store,
+		() => service as unknown as PluginDeployment,
+		async (content) => {
+			notifications.push(content);
+		},
+		() => now,
+	).tick();
+	assert.equal(store.jobs[0].status, "failed");
+	assert.match(notifications.at(-1)!, /1 server\(s\) completed\..* Dev one: Not checked against `odd\.jar`\.$/);
+});
+
 test("a refusal on one server is still told when another server's upload fails for good", async () => {
 	const store = memoryStore();
 	await store.accept(event);
