@@ -4,7 +4,6 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { Client } from "discord.js";
 import GithubPrStatus, {
-	advisesAgainstMerging,
 	applyRowUpdates,
 	collectOpenPullRequests,
 	createDigestRunner,
@@ -21,6 +20,8 @@ import GithubPrStatus, {
 	pullRequestAlert,
 	reviewAlert,
 	reviewCommentAlert,
+	reviewStatusAlert,
+	reviewVerdict,
 } from "../src/GithubPrStatus.ts";
 
 test("real HTTP authentication, rate-limit, server and timeout failures are logged without posting or leaking credentials", async () => {
@@ -507,7 +508,7 @@ function refreshHarness(live: Record<number, { state?: string; merged?: boolean;
 	const gets: string[] = [];
 	const api = {
 		get: async (path: string) => {
-			if (path.endsWith("/comments")) return { data: [] };
+			if (path.endsWith("/comments") || path.endsWith("/reviews")) return { data: [] };
 			gets.push(path);
 			const number = Number(path.split("/").at(-1));
 			const pull = live[number];
@@ -711,29 +712,25 @@ function liveChannel(number: number) {
 		},
 	};
 	const live: Record<string, unknown> = { ...pr(number), draft: false, state: "open", merged: false, merged_by: null };
-	const comments: { user: { login: string }; body: string; updated_at: string }[] = [];
-	const committer = { date: "2026-12-25T17:58:00Z" };
+	const reviews: { user: { login: string }; body: string; submitted_at?: string }[] = [];
+	const comments: { user: { login: string }; body: string; created_at: string }[] = [];
 	const api = {
 		get: async (path: string) => {
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}/comments`) return { data: comments };
-			if (path === "/repos/Team-Sneakymouse/a/commits/abc123") return { data: { commit: { committer } } };
+			if (path === `/repos/Team-Sneakymouse/a/pulls/${number}/reviews`) return { data: reviews };
+			if (path === "/repos/Team-Sneakymouse/a/pulls") return { data: live.state === "open" ? [{ ...pr(1), draft: false, head: { sha: "other" } }, live] : [] };
 			if (path === `/repos/Team-Sneakymouse/a/issues/${number}`) return { data: { closed_by: { login: "gh-closer" } } };
 			assert.equal(path, `/repos/Team-Sneakymouse/a/pulls/${number}`);
 			return { data: live };
 		},
 	};
 	const event = (action: string) => ({ action, pull_request: live, repository: repo("a") });
-	const check = (id: number, status: string, slug = "greptile-apps") => ({
-		action: status === "completed" ? "completed" : "created",
-		check_run: { id, status, app: { slug }, pull_requests: [{ number }] },
-		repository: repo("a"),
-	});
 	const row = (index: number) => {
 		const { texts, buttons } = inspect({ components: messages[index].components.map((component) => component.toJSON()) });
 		const position = texts.filter((text) => text.includes("/pull/")).findIndex((text) => text.includes(`/pull/${number})`));
 		return { text: texts.filter((text) => text.includes("/pull/"))[position], button: buttons[position] };
 	};
-	return { client: client as never, api, live, comments, committer, messages, post, event, check, row };
+	return { client: client as never, api, live, reviews, comments, messages, post, event, row };
 }
 
 test("pull request events update every message showing that PR and leave other rows and messages alone", async () => {
@@ -776,102 +773,167 @@ test("pull request events update every message showing that PR and leave other r
 	);
 });
 
-test("the Merge button is blocked while the code review runs, also in messages posted meanwhile", async () => {
-	const { client, api, live, post, event, check, row } = liveChannel(42);
-	const review = reviewAlert(client, api);
-	assert.equal(review(check(1, "in_progress", "github-actions")), undefined, "CI does not block merging");
-	assert.throws(() => review({ action: "created" }));
-	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(42), draft: false }));
+const marker = (verdict: string, head: string | null = "abc123", v: unknown = 1) =>
+	`<!-- pr-review ${JSON.stringify({ v, verdict, head })} -->\n**Findings**\n\nDo not merge.`;
+const reviewer = { login: "MotherMouse" };
 
-	await review(check(1, "queued"))?.send();
-	assert.deepEqual([row(0).button.label, row(0).button.style, row(0).button.disabled], ["Merge (in review)", 3, true]);
-	await pullRequestAlert(client, api)(event("opened"))?.send();
-	assert.equal(row(1).button.disabled, true);
+test("only our reviewer's marker at the very start of the text counts as a verdict", () => {
+	for (const verdict of ["pass", "block", "incomplete", "skipped"]) {
+		assert.deepEqual(reviewVerdict({ user: reviewer, body: marker(verdict) }), { v: 1, verdict, head: "abc123" });
+	}
+	assert.deepEqual(reviewVerdict({ user: reviewer, body: marker("failed", null) }), { v: 1, verdict: "failed", head: null });
+	for (const user of [{ login: "dani" }, { login: "MotherMouse[bot]" }, null]) assert.equal(reviewVerdict({ user, body: marker("block") }), undefined);
+	for (const body of [
+		null,
+		"",
+		`> quoted\n${marker("block")}`,
+		` ${marker("block")}`,
+		marker("block", "abc123", 2),
+		marker("maybe"),
+		'<!-- pr-review {"v":1,"verdict":"block"} -->',
+		"<!-- pr-review {broken} -->",
+		'<!-- pr-review {"v":1,\n"verdict":"block","head":"abc123"} -->',
+	]) {
+		assert.equal(reviewVerdict({ user: reviewer, body }), undefined, String(body));
+	}
+});
 
-	// A push restarts the review; the first one ending changes nothing.
-	await review(check(2, "in_progress"))?.send();
-	await review(check(1, "completed"))?.send();
-	assert.equal(row(0).button.disabled, true);
+test("a blocking review turns the button into a red, working Merge anyway until a push or a newer verdict", async () => {
+	const { client, api, live, reviews, comments, post, event, row } = liveChannel(46);
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(46), draft: false }));
+	const shown = () => [row(0).button.label, row(0).button.style, !!row(0).button.disabled];
+	const review = async (body: string, submitted_at: string) => {
+		reviews.push({ user: reviewer, body, submitted_at });
+		await reviewAlert(client, api)({ action: "submitted", review: { user: reviewer, body }, pull_request: { number: 46 }, repository: repo("a") })?.send();
+	};
+	const comment = async (body: string, created_at: string) => {
+		comments.push({ user: reviewer, body, created_at });
+		const issue = { number: 46, pull_request: {} };
+		await reviewCommentAlert(client, api)({ action: "created", issue, comment: { user: reviewer, body }, repository: repo("a") })?.send();
+	};
 
-	await review(check(2, "completed"))?.send();
-	for (const index of [0, 1]) {
-		const { button } = row(index);
-		assert.deepEqual([button.label, button.style, !!button.disabled, button.custom_id], ["Merge", 3, false, "ghpr-merge:a:42"]);
+	await review(marker("block"), "2026-12-28T14:00:00Z");
+	assert.deepEqual(shown(), ["Merge anyway", 4, false]);
+	assert.equal(row(0).button.custom_id, "ghpr-merge:a:46");
+
+	// Reviews do not run again after a push, so the push counts as the fix.
+	live.head = { sha: "def456" };
+	await pullRequestAlert(client, api)(event("synchronize"))?.send();
+	assert.deepEqual(shown(), ["Merge", 3, false]);
+
+	for (const verdict of ["pass", "incomplete"]) {
+		await review(marker("block", "def456"), "2026-12-28T15:00:00Z");
+		assert.deepEqual(shown(), ["Merge anyway", 4, false]);
+		await review(marker(verdict, "def456"), "2026-12-28T15:01:00Z");
+		assert.deepEqual(shown(), ["Merge", 3, false], verdict);
+		reviews.length = 0;
 	}
 
-	// A review that ends after the PR was merged must not bring the button back.
+	// The latest verdict wins across reviews and comments, in both directions.
+	for (const body of [marker("skipped", "def456"), marker("failed", null)]) {
+		await review(marker("block", "def456"), "2026-12-28T16:00:00Z");
+		await comment(body, "2026-12-28T16:01:00Z");
+		assert.deepEqual(shown(), ["Merge", 3, false], body);
+		await review(marker("block", "def456"), "2026-12-28T16:02:00Z");
+		assert.deepEqual(shown(), ["Merge anyway", 4, false]);
+		reviews.length = comments.length = 0;
+	}
+
+	// Neither other people's texts nor a review still being written replace the verdict.
+	reviews.push({ user: reviewer, body: marker("block", "def456"), submitted_at: "2026-12-28T17:00:00Z" });
+	reviews.push({ user: { login: "dani" }, body: marker("pass", "def456"), submitted_at: "2026-12-28T17:01:00Z" });
+	reviews.push({ user: reviewer, body: marker("pass", "def456") });
+	comments.push({ user: reviewer, body: marker("pass", "def456", 2), created_at: "2026-12-28T17:02:00Z" });
+	await pullRequestAlert(client, api)(event("edited"))?.send();
+	assert.deepEqual(shown(), ["Merge anyway", 4, false]);
+
+	// A verdict that arrives after the PR was merged must not bring the button back.
 	Object.assign(live, { state: "closed", merged: true, merged_by: { login: "gh" } });
-	await review(check(3, "completed"))?.send();
+	await review(marker("block", "def456"), "2026-12-28T18:00:00Z");
 	assert.equal(row(0).button.label, "Merged by gh");
 });
 
-const summary = (verdict: string) =>
-	`<!-- greptile_summary -->\n\n<h2>Confidence Score: 4/5</h2>\n\n**[High impact]** Touches rewards\\.\n\n${verdict}\n\n<h2>Findings</h2>\n\n1. Do not merge two stacks`;
-
-test("only a verdict against merging counts, however it is worded", () => {
-	for (const verdict of [
-		"Do not merge. The midnight payout issue can cause party members to miss their cut.",
-		"Do not merge yet. The lift logic lacks tests.",
-		"This PR is not safe to merge because strain powers can persist.",
-		"Unsafe to merge. The HUD shows a stale winner.",
-		"Advise against merging. The blocker leaves Jimmy in front.",
-		"Merge is blocked because stacks may no longer be recognized.",
-		"Fix the protection left active by gun hits before merging.",
-	])
-		assert.equal(advisesAgainstMerging(summary(verdict)), true, verdict);
-	for (const verdict of [
-		"This PR is safe to merge.",
-		"Merge is not blocked by the listed finding.",
-		"Merging is not blocked.",
-		"No finding blocks merging. The open finding is marked as not blocking merging.",
-		"",
-	])
-		assert.equal(advisesAgainstMerging(summary(verdict)), false, verdict);
+test("review and comment events without a verdict change nothing", () => {
+	const api = { get: async () => assert.fail("nothing to look up") };
+	const review = (user: unknown, body: string | null) =>
+		reviewAlert({} as never, api)({ action: "submitted", review: { user, body }, pull_request: { number: 46 }, repository: repo("a") });
+	const comment = (user: unknown, body: string, issue: Record<string, unknown> = { number: 46, pull_request: {} }) =>
+		reviewCommentAlert({} as never, api)({ action: "created", issue, comment: { user, body }, repository: repo("a") });
+	assert.equal(review({ login: "dani" }, marker("block")), undefined);
+	assert.equal(review(reviewer, null), undefined);
+	assert.equal(comment({ login: "dani" }, marker("skipped")), undefined);
+	assert.equal(comment(reviewer, "/review"), undefined);
+	assert.equal(comment(reviewer, marker("skipped"), { number: 46 }), undefined, "Comments on issues are ignored");
+	assert.throws(() => reviewAlert({} as never, api)({ action: "submitted" }));
+	assert.throws(() => reviewCommentAlert({} as never, api)({ action: "created" }));
 });
 
-test("a verdict against merging turns the button into a red, working Merge anyway until a commit or review follows", async () => {
-	const { client, api, comments, committer, post, event, check, row } = liveChannel(46);
-	const updated_at = "2026-12-25T18:01:14Z";
-	const pull = { repository: "Team-Sneakymouse/a", ...pr(46), draft: false };
-	post(formatPullRequestAlert(pull));
-	const comment = (login = "greptile-apps[bot]", issue: Record<string, unknown> = { number: 46, pull_request: {} }) =>
-		reviewCommentAlert(client, api)({ action: "edited", issue, comment: { user: { login } }, repository: repo("a") });
-	assert.equal(comment("dani"), undefined);
-	assert.equal(comment(undefined, { number: 46 }), undefined, "Comments on issues are ignored");
+const statusEvent = (id: number, state: string, sha: string, overrides: Record<string, unknown> = {}) => ({
+	id,
+	sha,
+	state,
+	context: "MotherMouse review",
+	created_at: new Date().toISOString(),
+	sender: reviewer,
+	repository: repo("a"),
+	...overrides,
+});
 
-	// The check completes before the verdict is written.
-	await reviewAlert(client, api)(check(1, "in_progress"))?.send();
-	comments.push(
-		{ user: { login: "greptile-apps[bot]" }, body: "<!-- greptile_summary -->", updated_at },
-		{ user: { login: "dani" }, body: "greptile_summary: this is safe to merge", updated_at },
-	);
-	await reviewAlert(client, api)(check(1, "completed"))?.send();
-	assert.equal(row(0).button.label, "Merge");
-	comments[0].body = summary("Do not merge. It is broken.");
-	await comment()?.send();
-	const { button } = row(0);
-	assert.deepEqual([button.label, button.style, !!button.disabled, button.custom_id], ["Merge anyway", 4, false, "ghpr-merge:a:46"]);
+test("the Merge button is blocked while the PR's commit waits for or is in review, also in messages posted meanwhile", async () => {
+	const { client, api, live, reviews, post, event, row } = liveChannel(42);
+	live.head = { sha: "first" };
+	const alert = reviewStatusAlert(client, api);
+	const status = async (...args: Parameters<typeof statusEvent>) => alert(statusEvent(...args))?.send();
+	const shown = (index = 0) => [row(index).button.label, row(index).button.style, !!row(index).button.disabled];
+	const blocked = ["Merge (in review)", 3, true];
+	const open = ["Merge", 3, false];
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(42), draft: false, head: { sha: "first" } }));
 
-	// A commit made while the review was still running does not answer its verdict; a later one does.
-	committer.date = "2026-12-25T17:59:01Z";
+	assert.equal(alert(statusEvent(1, "pending", "first", { context: "ci" })), undefined, "Other statuses do not block merging");
+	assert.equal(alert(statusEvent(1, "pending", "first", { sender: { login: "dani" } })), undefined);
+	assert.throws(() => alert({ state: "pending" }));
+
+	await status(10, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	await status(11, "pending", "first");
+	await pullRequestAlert(client, api)(event("opened"))?.send();
+	assert.deepEqual(shown(1), blocked);
+
+	// The review is posted just before the final status, which then settles the button.
+	reviews.push({ user: reviewer, body: marker("block", "first"), submitted_at: "2026-12-28T14:00:00Z" });
+	await reviewAlert(client, api)({ review: reviews[0], pull_request: { number: 42 }, repository: repo("a") })?.send();
+	assert.deepEqual(shown(), blocked);
+	await status(12, "failure", "first");
+	for (const index of [0, 1]) assert.deepEqual(shown(index), ["Merge anyway", 4, false]);
+	await status(11, "pending", "first");
+	assert.deepEqual(shown(), ["Merge anyway", 4, false], "An older event arriving late changes nothing");
+
+	// Another review of the same commit blocks the button again until it passes.
+	await status(13, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	reviews.push({ user: reviewer, body: marker("pass", "first"), submitted_at: "2026-12-28T15:00:00Z" });
+	await status(14, "success", "first");
+	assert.deepEqual(shown(), open);
+
+	// Pushes are not reviewed, so a push during a review unblocks the button.
+	await status(15, "pending", "first");
+	assert.deepEqual(shown(), blocked);
+	live.head = { sha: "second" };
 	await pullRequestAlert(client, api)(event("synchronize"))?.send();
-	assert.equal(row(0).button.label, "Merge anyway");
-	committer.date = "2026-12-25T18:21:11Z";
-	await pullRequestAlert(client, api)(event("synchronize"))?.send();
-	assert.deepEqual([row(0).button.label, row(0).button.style], ["Merge", 3]);
+	assert.deepEqual(shown(), open);
+	await status(16, "failure", "first");
+	assert.deepEqual(shown(), open);
+});
 
-	// Another review that still objects counts again.
-	comments[0].updated_at = "2026-12-25T18:30:00Z";
-	await comment()?.send();
-	assert.equal(row(0).button.label, "Merge anyway");
-	await reviewAlert(client, api)(check(2, "in_progress"))?.send();
-	assert.equal(row(0).button.label, "Merge (in review)");
-	await reviewAlert(client, api)(check(2, "completed"))?.send();
-	comments[0].body = summary("This PR is safe to merge.");
-	await comment()?.send();
-	assert.deepEqual([row(0).button.label, row(0).button.style], ["Merge", 3]);
-	await pullRequestAlert(client, api)(event("edited"))?.send();
-	assert.equal(row(0).button.label, "Merge");
+test("a review whose end was never reported stops blocking the button", async () => {
+	const { client, api, live, post, row } = liveChannel(43);
+	live.head = { sha: "stuck" };
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(43), draft: false, head: { sha: "stuck" } }));
+	const minutesAgo = (minutes: number) => ({ created_at: new Date(Date.now() - minutes * 60 * 1000).toISOString() });
+	await reviewStatusAlert(client, api)(statusEvent(1, "pending", "stuck", minutesAgo(29)))?.send();
+	assert.equal(row(0).button.disabled, true);
+	await reviewStatusAlert(client, api)(statusEvent(2, "pending", "stuck", minutesAgo(31)))?.send();
+	assert.deepEqual([row(0).button.label, !!row(0).button.disabled], ["Merge", false]);
 });
 
 test("the daily digest shows the review verdict too", async () => {
@@ -880,9 +942,7 @@ test("the daily digest shows the review verdict too", async () => {
 		get: async (path) => {
 			if (path.startsWith("/orgs/")) return { data: [repo("a")] };
 			if (path.endsWith("/pulls")) return { data: [open, { ...open, number: 2 }] };
-			if (path.includes("/commits/")) return { data: { commit: { committer: { date: "2026-12-25T17:58:00Z" } } } };
-			const review = { user: { login: "greptile-apps[bot]" }, body: summary("Do not merge."), updated_at: "2026-12-25T18:01:14Z" };
-			return { data: path.includes("/issues/1/") ? [review] : [] };
+			return { data: path.endsWith("/pulls/1/reviews") ? [{ user: reviewer, body: marker("block"), submitted_at: "2026-12-28T14:00:00Z" }] : [] };
 		},
 	});
 	assert.deepEqual(
@@ -892,21 +952,6 @@ test("the daily digest shows the review verdict too", async () => {
 			["Merge", 3],
 		],
 	);
-});
-
-test("a review whose end was never reported stops blocking the button", async () => {
-	const { client, api, check, row, post, event } = liveChannel(43);
-	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(43), draft: false }));
-	await reviewAlert(client, api)(check(1, "in_progress"))?.send();
-	assert.equal(row(0).button.disabled, true);
-	const now = Date.now;
-	Date.now = () => now() + 31 * 60 * 1000;
-	try {
-		await pullRequestAlert(client, api)(event("edited"))?.send();
-	} finally {
-		Date.now = now;
-	}
-	assert.equal(row(0).button.label, "Merge");
 });
 
 test("a merge clicked in Discord names that member in the PR's other messages too", async () => {

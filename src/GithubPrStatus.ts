@@ -127,44 +127,61 @@ function mergeId(pull: PullRef): string {
 
 const pullKey = (pull: PullRef) => `${pull.repository.toLowerCase()}#${pull.number}`;
 
-const REVIEW_APP = "greptile-apps";
-// Reviews take minutes. The limit keeps a missed "completed" event from blocking the button for good.
-const REVIEW_LIMIT = 30 * 60 * 1000;
-// Fed by check_run events: fine-grained tokens cannot read check runs through the API.
-const runningReviews = new Map<string, { id: number; since: number }>();
+// Our PR reviewer posts as the bot's own GitHub account and starts every review and comment with a marker.
+const REVIEWER = "MotherMouse";
+const REVIEW_MARKER = /^<!-- pr-review (\{[^\n]*\}) -->/;
+const reviewMarkerSchema = z.object({
+	v: z.literal(1),
+	verdict: z.enum(["pass", "block", "incomplete", "skipped", "failed"]),
+	head: z.string().nullable(),
+});
+const reviewPostSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullish() });
 
-function isInReview(pull: PullRef): boolean {
-	const review = runningReviews.get(pullKey(pull));
-	return !!review && Date.now() - review.since < REVIEW_LIMIT;
+/** The verdict in a review or comment; undefined unless our reviewer wrote it in a known format. */
+export function reviewVerdict({ user, body }: z.infer<typeof reviewPostSchema>): z.infer<typeof reviewMarkerSchema> | undefined {
+	const json = user?.login === REVIEWER && REVIEW_MARKER.exec(body ?? "")?.[1];
+	if (!json) return;
+	try {
+		return reviewMarkerSchema.safeParse(JSON.parse(json)).data;
+	} catch {
+		return;
+	}
 }
 
-const REVIEW_AUTHOR = `${REVIEW_APP}[bot]`;
-// The review's check succeeds whatever the verdict; only the wording of its summary comment tells.
-const DO_NOT_MERGE =
-	/\b(?:do not merge|not (?:look |appear )?safe to merge|unsafe to merge|merge is unsafe|advise against merging|(?:merge|merging) is blocked|before merging)\b/i;
-
-/** Whether a review summary advises against merging. Only the verdict above the findings counts. */
-export function advisesAgainstMerging(summary: string): boolean {
-	return DO_NOT_MERGE.test(summary.split(/<h[23]>(?!Confidence)/)[0]);
-}
-
-const reviewCommentSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullish(), updated_at: z.string() });
-const commitSchema = z.object({ commit: z.object({ committer: z.object({ date: z.string() }) }) });
+// Only a review that was not submitted yet has no submitted_at.
+const reviewSchema = reviewPostSchema.extend({ submitted_at: z.string().nullish() });
+const commentSchema = reviewPostSchema.extend({ created_at: z.string() });
 
 /**
- * Whether the PR's latest code review advises against merging and nothing was committed since. Pushes do
- * not start another review, so any later commit is taken as the fix.
+ * Whether the PR's latest verdict blocks the commit it is at now. Pushes do not start another review, so
+ * any other head commit is taken as the fix.
  */
 async function isAdvisedAgainst(api: { get: GithubGet }, pull: PullRef & { head: { sha: string } }): Promise<boolean> {
-	const comments = await pages(api, `/repos/${pull.repository}/issues/${pull.number}/comments`, {}, reviewCommentSchema);
-	const summary = comments.findLast(({ user, body }) => user?.login === REVIEW_AUTHOR && body?.includes("greptile_summary"));
-	if (!summary || !advisesAgainstMerging(summary.body ?? "")) return false;
-	// Compared by time, not by reviewed commit: one pushed during the review does not answer its verdict.
-	const { commit } = commitSchema.parse((await api.get(`/repos/${pull.repository}/commits/${pull.head.sha}`, { params: {} })).data);
-	return Date.parse(commit.committer.date) <= Date.parse(summary.updated_at);
+	const reviews = await pages(api, `/repos/${pull.repository}/pulls/${pull.number}/reviews`, {}, reviewSchema);
+	const comments = await pages(api, `/repos/${pull.repository}/issues/${pull.number}/comments`, {}, commentSchema);
+	const latest = [
+		...reviews.map((review) => ({ verdict: reviewVerdict(review), at: Date.parse(review.submitted_at ?? "") })),
+		...comments.map((comment) => ({ verdict: reviewVerdict(comment), at: Date.parse(comment.created_at) })),
+	]
+		.filter(({ verdict, at }) => verdict && at)
+		.sort((a, b) => b.at - a.at)[0]?.verdict;
+	return latest?.verdict === "block" && latest.head === pull.head.sha;
 }
 
-function pullButton(pull: PullRef & { draft: boolean; advisedAgainst?: boolean }): ButtonBuilder {
+const REVIEW_STATUS = "MotherMouse review";
+// Reviews wait in line and take minutes. The limit keeps a missed event or an outage from blocking the button for good.
+const REVIEW_LIMIT = 30 * 60 * 1000;
+// The reviewer's latest status per commit. Fed by status events alone, so the token needs no access to commit statuses.
+const reviewStatuses = new Map<string, { id: number; pending: boolean; since: number }>();
+
+const commitKey = (repository: string, sha: string) => `${repository.toLowerCase()}@${sha}`;
+
+function isInReview(pull: PullRef & { head: { sha: string } }): boolean {
+	const status = reviewStatuses.get(commitKey(pull.repository, pull.head.sha));
+	return !!status?.pending && Date.now() - status.since < REVIEW_LIMIT;
+}
+
+function pullButton(pull: PullRef & { draft: boolean; head: { sha: string }; advisedAgainst?: boolean }): ButtonBuilder {
 	if (pull.draft) {
 		return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open draft").setURL(`https://github.com/${pull.repository}/pull/${pull.number}`);
 	}
@@ -301,54 +318,74 @@ export function pullRequestAlert(client: Client, api: { get: GithubGet }) {
 	};
 }
 
-const checkRunEventSchema = z.object({
-	check_run: z.object({
-		id: z.number().int(),
-		status: z.string(),
-		app: z.object({ slug: z.string().nullish() }).nullable(),
-		pull_requests: z.array(z.object({ number: z.number().int().positive() })),
-	}),
+const statusEventSchema = z.object({
+	id: z.number().int(),
+	sha: z.string(),
+	context: z.string(),
+	state: z.string(),
+	created_at: z.string(),
+	sender: z.object({ login: z.string() }),
 	repository: repositorySchema,
 });
 
 /**
- * Handler for GitHub `check_run` webhook events: blocks the Merge buttons of a PR while its code review
- * runs. Returns undefined for every other check. Throws a ZodError for malformed payloads.
+ * Handler for GitHub `status` webhook events: blocks the Merge buttons of the PRs at a commit while our
+ * reviewer has it in line or in review. Returns undefined for every other status. Throws a ZodError for
+ * malformed payloads.
  */
-export function reviewAlert(client: Client, api: { get: GithubGet }) {
+export function reviewStatusAlert(client: Client, api: { get: GithubGet }) {
 	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
-		const { check_run: check, repository } = checkRunEventSchema.parse(payload);
-		if (check.app?.slug !== REVIEW_APP || !check.pull_requests.length) return;
-		const pulls = check.pull_requests.map(({ number }) => ({ repository: repository.full_name, number }));
+		const { repository, ...status } = statusEventSchema.parse(payload);
+		if (status.context !== REVIEW_STATUS || status.sender.login !== REVIEWER) return;
 		return {
 			send: async () => {
-				for (const pull of pulls) {
-					const key = pullKey(pull);
-					if (check.status !== "completed") runningReviews.set(key, { id: check.id, since: Date.now() });
-					// A push during a review starts another one; the old one ending must not unblock the button.
-					else if (runningReviews.get(key)?.id === check.id) runningReviews.delete(key);
+				const key = commitKey(repository.full_name, status.sha);
+				// Events can arrive out of order; an older "pending" must not block the button again.
+				if (status.id > (reviewStatuses.get(key)?.id ?? 0)) {
+					reviewStatuses.set(key, { id: status.id, pending: status.state === "pending", since: Date.parse(status.created_at) });
 				}
-				for (const pull of pulls) await updatePullRows(client, api, pull);
+				// The event names no PR.
+				const pulls = await pages(api, `/repos/${repository.full_name}/pulls`, { state: "open" }, pullRequestSchema);
+				for (const { number, head } of pulls) {
+					if (head.sha === status.sha) await updatePullRows(client, api, { repository: repository.full_name, number });
+				}
 			},
 		};
 	};
 }
 
-const commentEventSchema = z.object({
-	issue: z.object({ number: z.number().int().positive(), pull_request: z.unknown().optional() }),
-	comment: z.object({ user: z.object({ login: z.string() }).nullable() }),
+const reviewEventSchema = z.object({
+	review: reviewPostSchema,
+	pull_request: z.object({ number: z.number().int().positive() }),
 	repository: repositorySchema,
 });
 
 /**
- * Handler for GitHub `issue_comment` webhook events: the code review writes its verdict into its comment
- * shortly after its check completed. Returns undefined for every other comment. Throws a ZodError for
- * malformed payloads.
+ * Handler for GitHub `pull_request_review` webhook events: updates the PR's rows when our reviewer posts a
+ * verdict. Returns undefined for every other review. Throws a ZodError for malformed payloads.
+ */
+export function reviewAlert(client: Client, api: { get: GithubGet }) {
+	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
+		const { review, pull_request: pull, repository } = reviewEventSchema.parse(payload);
+		if (!reviewVerdict(review)) return;
+		return { send: () => updatePullRows(client, api, { repository: repository.full_name, number: pull.number }) };
+	};
+}
+
+const commentEventSchema = z.object({
+	issue: z.object({ number: z.number().int().positive(), pull_request: z.unknown().optional() }),
+	comment: reviewPostSchema,
+	repository: repositorySchema,
+});
+
+/**
+ * Handler for GitHub `issue_comment` webhook events: our reviewer reports in a plain comment that it did not
+ * review a PR. Returns undefined for every other comment. Throws a ZodError for malformed payloads.
  */
 export function reviewCommentAlert(client: Client, api: { get: GithubGet }) {
 	return (payload: unknown): { send(): Promise<unknown> } | undefined => {
 		const { issue, comment, repository } = commentEventSchema.parse(payload);
-		if (!issue.pull_request || comment.user?.login !== REVIEW_AUTHOR) return;
+		if (!issue.pull_request || !reviewVerdict(comment)) return;
 		return { send: () => updatePullRows(client, api, { repository: repository.full_name, number: issue.number }) };
 	};
 }
@@ -605,7 +642,7 @@ async function liveRow(api: { get: GithubGet }, pull: PullRef): Promise<RowUpdat
 		return { state: "closed", text, button: done.setStyle(ButtonStyle.Danger).setLabel(doneLabel("Closed", issue.closed_by?.login)).toJSON() };
 	}
 	const advisedAgainst = !live.draft && (await isAdvisedAgainst(api, { ...pull, head: live.head }));
-	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, advisedAgainst }).toJSON() };
+	return { state: live.draft ? "draft" : "open", text, button: pullButton({ ...pull, draft: live.draft, head: live.head, advisedAgainst }).toJSON() };
 }
 
 /** Look up the live state of every PR in one digest message that is not already marked merged. */
