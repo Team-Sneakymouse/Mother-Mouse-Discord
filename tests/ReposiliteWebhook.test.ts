@@ -421,7 +421,7 @@ test("a refusal on one server is still told when another server's upload fails f
 		await worker.tick();
 	}
 	assert.equal(store.jobs[0].status, "failed");
-	assert.match(notifications.at(-1)!, /failed for .* after 12 attempts.* It also was not delivered to Dev two: it closes a loop\./);
+	assert.match(notifications.at(-1)!, /^The JAR was not delivered to Dev two: it closes a loop\. Automatic deployment failed for .* after 12 attempts/);
 });
 
 test("retries skip uploads and announcements for servers already completed", async () => {

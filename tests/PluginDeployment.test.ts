@@ -668,6 +668,12 @@ test("a jar that closes a load-order loop with installed and staged plugins is r
 	assert.deepEqual(Object.keys(server.files), before);
 });
 
+test("a first install beside a hand-named jar of the same plugin counts both jars", async () => {
+	const files = { "/plugins/hand-named.jar": paperJar("Example", ["Bar"]), "/plugins/Bar.jar": paperJar("Bar", ["Baz"]), "/plugins/Baz.jar": paperJar("Baz") };
+	const example = jar({ "paper-plugin.yml": "name: Example\ndependencies:\n  server:\n    Baz:\n      load: AFTER" });
+	await assert.rejects(panel(files, example).service().deploy("server", "Example"), LoadLoopError);
+});
+
 test("a server that already has a loop still takes the jar that repairs it", async () => {
 	const server = panel(
 		{ "/plugins/Example-1.0.jar": paperJar("Example", ["Other"]), "/plugins/Other.jar": paperJar("Other", ["Example"]) },

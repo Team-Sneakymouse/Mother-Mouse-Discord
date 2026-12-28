@@ -184,7 +184,8 @@ export class ReposiliteWorker {
 					await this.report(
 						job,
 						"failure",
-						`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.${job.refused ? ` It also ${job.refused}` : ""}`,
+						// The refusal comes first: a tracked push shows only the first 600 characters.
+						`${job.refused ? `The JAR ${job.refused} ` : ""}Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
 					);
 				}
 			} else if (job.notified) {

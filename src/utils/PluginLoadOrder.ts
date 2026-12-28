@@ -114,13 +114,14 @@ export function nextStart(installed: PluginDescriptor[], staged: PluginDescripto
 }
 
 /**
- * The loop that `jar` closes when it joins `current`, replacing the plugin of the same name. Loops that are there without
- * it don't count, so they block neither other jars nor the one that repairs them.
+ * The loop that `jar` closes at the next start. It replaces the plugin of its name, or with `beside` loads next to a jar
+ * that holds one, as Paper then does. Loops that are there without it don't count, so they block neither other jars nor the
+ * one that repairs them.
  */
-export function closedLoop(current: PluginDescriptor[], jar: PluginDescriptor): LoadLoop | undefined {
+export function closedLoop(current: PluginDescriptor[], jar: PluginDescriptor, beside = false): LoadLoop | undefined {
 	const key = (link: OrderLink) => `${link.from}\n${link.to}`;
 	const before = new Set(orderLinks(current).map(key));
-	const after = orderLinks([...current.filter((plugin) => plugin.name !== jar.name), jar]);
+	const after = orderLinks([...current.filter((plugin) => beside || plugin.name !== jar.name), jar]);
 	const real = new Set([...current.map((plugin) => plugin.name), jar.name]);
 	let found: LoadLoop | undefined;
 	let cost = Infinity;

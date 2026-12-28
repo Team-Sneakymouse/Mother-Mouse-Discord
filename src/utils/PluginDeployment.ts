@@ -313,7 +313,12 @@ export class PluginDeployment {
 	 * Refuses a Paper plugin that closes a load-order loop among the plugins of the server's next start. Returns the jars
 	 * that could not be read, in time or at all: they are left out of the check instead of blocking every delivery.
 	 */
-	private async checkLoadOrder(server: string, installed: RemoteFile[], staged: RemoteFile[], jar: { name: string; bytes: Uint8Array }): Promise<string[]> {
+	private async checkLoadOrder(
+		server: string,
+		installed: RemoteFile[],
+		staged: RemoteFile[],
+		jar: { name: string; bytes: Uint8Array; firstInstall: boolean },
+	): Promise<string[]> {
 		let plugin: PluginDescriptor | null;
 		try {
 			plugin = await readDescriptor(async (start, end) => jar.bytes.subarray(start, end), jar.bytes.length);
@@ -344,7 +349,7 @@ export class PluginDeployment {
 		};
 		const current = nextStart(await readAll("/plugins", installed), await readAll(UPDATE_FOLDER, staged));
 		this.descriptors.save();
-		const loop = closedLoop(current, plugin);
+		const loop = closedLoop(current, plugin, jar.firstInstall);
 		if (loop) throw new LoadLoopError(explainLoop(loop));
 		return unread;
 	}
@@ -426,9 +431,9 @@ export class PluginDeployment {
 			await this.ensureDirectory(server, "/plugins");
 			const installed = await this.files(server, "/plugins");
 			const staged = installed.some((file) => !file.is_file && file.name === ".update") ? await this.files(server, UPDATE_FOLDER) : [];
-			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes });
-			if (!publishedFiles(installed, artifact).length) {
-				firstInstall = true;
+			firstInstall = !publishedFiles(installed, artifact).length;
+			unread = await this.checkLoadOrder(server, installed, staged, { name: artifact.filename, bytes, firstInstall });
+			if (firstInstall) {
 				directory = "/plugins";
 				// Leftover staged copies would replace the new install on the next restart.
 				staleStaged = publishedFiles(staged, artifact);
