@@ -15,7 +15,6 @@ import {
 	mavenOptions,
 	oldFiles,
 	PluginDeployment,
-	unreadNote,
 } from "../src/utils/PluginDeployment.ts";
 import { DescriptorStore } from "../src/utils/PluginDescriptors.ts";
 
@@ -663,7 +662,7 @@ test("a jar that closes a load-order loop with installed and staged plugins is r
 		(error) =>
 			error instanceof LoadLoopError &&
 			error.message ===
-				"Not delivered: it closes a plugin load-order loop: Example → Other → Magic → Example (each waits for the next). The closing link is `Other` with `load: BEFORE` in Example's `paper-plugin.yml`. Usual fix: `load: OMIT` with `join-classpath: true` there.",
+				"Not delivered. It closes a plugin load-order loop: Example → Other → Magic → Example (each waits for the next). The closing link is `Other` with `load: BEFORE` in Example's `paper-plugin.yml`. Usual fix: `load: OMIT` with `join-classpath: true` there.",
 	);
 	assert.deepEqual(Object.keys(server.files), before);
 });
@@ -682,12 +681,23 @@ test("a first install beside a hand-named jar of the same plugin counts both jar
 	await assert.rejects(panel(replaced, paperJar("Example")).service().deploy("server", "Example"), LoadLoopError);
 });
 
+test("an update replaces one jar of its plugin; a second one beside it still counts", async () => {
+	const files = {
+		"/plugins/Example-1.0.jar": paperJar("Example"),
+		"/plugins/hand-named.jar": paperJar("Example", ["Bar"]),
+		"/plugins/Bar.jar": paperJar("Bar", ["Baz"]),
+		"/plugins/Baz.jar": paperJar("Baz"),
+	};
+	const example = jar({ "paper-plugin.yml": "name: Example\ndependencies:\n  server:\n    Baz:\n      load: AFTER" });
+	await assert.rejects(panel(files, example).service().deploy("server", "Example"), LoadLoopError);
+});
+
 test("a server that already has a loop still takes the jar that repairs it", async () => {
 	const server = panel(
 		{ "/plugins/Example-1.0.jar": paperJar("Example", ["Other"]), "/plugins/Other.jar": paperJar("Other", ["Example"]) },
 		paperJar("Example"),
 	);
-	assert.deepEqual((await server.service().deploy("server", "Example")).unread, []);
+	assert.equal((await server.service().deploy("server", "Example")).unchecked, "");
 	assert.ok(server.files["/plugins/.update/Example-2.0.jar"]);
 });
 
@@ -726,9 +736,8 @@ test("a node without range support is read whole; unreadable jars are named and 
 		paperJar("Example"),
 		{ ranges: false },
 	);
-	const { unread } = await server.service().deploy("server", "Example");
-	assert.deepEqual(unread, ["Broken.jar"]);
-	assert.equal(unreadNote(unread, "Example-2.0.jar"), " Load order not checked against 1 unreadable JAR(s): `Broken.jar`.");
+	const { unchecked } = await server.service().deploy("server", "Example");
+	assert.equal(unchecked, "Load order not checked against 1 unreadable JAR(s): `Broken.jar`.");
 	const looped = panel({ "/plugins/Other.jar": paperJar("Other", ["Example"]) }, paperJar("Example", ["Other"]), { ranges: false });
 	await assert.rejects(looped.service().deploy("server", "Example"), LoadLoopError);
 });
@@ -737,8 +746,8 @@ test("the check ends at its time limit: what it read still counts, and the rest 
 	const files: Record<string, Uint8Array> = { "/plugins/A-Other.jar": paperJar("Other", ["Example"]), "/plugins/B-1.jar": paperJar("B1") };
 	for (let i = 0; i < 20; i++) files[`/plugins/Hang-${i}.jar`] = paperJar(`Hang${i}`);
 	const server = panel(files, paperJar("Example"), { hanging: "/plugins/Hang" });
-	const { unread } = await server.service(undefined, 100).deploy("server", "Example");
-	assert.equal(unread.length, 20);
+	const { unchecked } = await server.service(undefined, 100).deploy("server", "Example");
+	assert.match(unchecked, /against 20 unreadable JAR/);
 	assert.equal(server.downloads.length, 5);
 	const looped = panel({ ...files }, paperJar("Example", ["Other"]), { hanging: "/plugins/Hang" });
 	await assert.rejects(looped.service(undefined, 100).deploy("server", "Example"), LoadLoopError);
@@ -746,6 +755,6 @@ test("the check ends at its time limit: what it read still counts, and the rest 
 
 test("a delivered jar whose own descriptor can't be read is said to be unchecked", async () => {
 	const { service } = setup();
-	const { unread } = await service.deploy("server", "Example");
-	assert.equal(unreadNote(unread, "Example-2.0.jar"), " Its load order was not checked: its plugin descriptor can't be read.");
+	const { unchecked } = await service.deploy("server", "Example");
+	assert.equal(unchecked, "Its load order was not checked: its plugin descriptor can't be read.");
 });

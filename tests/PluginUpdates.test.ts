@@ -215,7 +215,7 @@ test("retry migrates an existing deployment message and skips its recorded succe
 	const service = {
 		async deploy(_server: string, id: string) {
 			deployed.push(id);
-			return { ...artifacts[1], unread: [] };
+			return { ...artifacts[1], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	const event = click(target.result, customId(selection, "retry"));
@@ -275,7 +275,7 @@ test("uploads deploy the pinned versions", async () => {
 	const service = {
 		async deploy(server: string, id: string, options: unknown) {
 			calls.push([server, id, options]);
-			return { ...artifacts[0], unread: [] };
+			return { ...artifacts[0], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "upload")).interaction);
@@ -312,7 +312,7 @@ test("retry skips recorded successes and persists each new success before starti
 			assert.equal(server, "abcdefgh");
 			if (id === "Plugin2") assert.ok(readState(target.result).completed.some((item) => item.id === "Plugin1"));
 			deployed.push(id);
-			return { ...artifacts.find((artifact) => artifact.id === id)!, version: "new-release", unread: [] };
+			return { ...artifacts.find((artifact) => artifact.id === id)!, version: "new-release", unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "retry")).interaction);
@@ -328,7 +328,7 @@ test("failed releases remain retryable after a new controller is created", async
 	const first = {
 		async deploy(_server: string, id: string) {
 			if (id === "Plugin1") throw new Error("network failure");
-			return { ...artifacts[0], unread: [] };
+			return { ...artifacts[0], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	const initialClick = click(target.result, customId(selection, "upload"));
@@ -340,7 +340,7 @@ test("failed releases remain retryable after a new controller is created", async
 	const second = {
 		async deploy(_server: string, id: string) {
 			deployed.push(id);
-			return { ...artifacts[1], unread: [] };
+			return { ...artifacts[1], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	await new PluginUpdatesController(() => second, unmanaged).component(click(target.result, customId(restored, "retry")).interaction);
@@ -356,7 +356,7 @@ test("retry after an upload but before recording success repeats that artifact",
 	const service = {
 		async deploy() {
 			calls++;
-			return { ...artifacts[0], unread: [] };
+			return { ...artifacts[0], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "retry")).interaction);
@@ -381,7 +381,7 @@ test("failure to persist an upload stops the batch and the next controller retri
 	const service = {
 		async deploy(_server: string, id: string) {
 			deployed.push(id);
-			return { ...artifacts.find((artifact) => artifact.id === id)!, unread: [] };
+			return { ...artifacts.find((artifact) => artifact.id === id)!, unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	await new PluginUpdatesController(() => service, unmanaged).component(click(target.result, customId(selection, "upload")).interaction);
@@ -515,7 +515,7 @@ test("message lock rejects concurrent retries and server lock rejects another me
 		async deploy() {
 			started();
 			await blocker;
-			return { ...artifacts[0], unread: [] };
+			return { ...artifacts[0], unchecked: "" };
 		},
 	} as unknown as PluginDeployment;
 	const controller = new PluginUpdatesController(() => service, unmanaged);

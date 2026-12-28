@@ -14,7 +14,6 @@ import {
 	mavenOptions,
 	PluginDeployment,
 	type Server,
-	unreadNote,
 } from "./utils/PluginDeployment.js";
 import { storedDescriptors } from "./utils/PluginDescriptors.js";
 
@@ -40,6 +39,7 @@ const eventSchema = z.object({
 	uploadedBy: z.string().max(500),
 });
 export type UploadEvent = z.infer<typeof eventSchema>;
+type Refusal = { server: string; reason: string };
 export type WebhookJob = {
 	id: string;
 	payload: UploadEvent;
@@ -51,10 +51,10 @@ export type WebhookJob = {
 	completed: string[];
 	notified: boolean;
 	last_error: string;
-	/** Which servers refused the jar for a load-order loop at the last attempt, and why. */
-	refused?: string;
-	/** Jars that could not be read for the load-order check on the completed servers. */
-	unread?: string[];
+	/** The servers that refused the jar for a load-order loop at the last attempt, and why. */
+	refused?: Refusal[];
+	/** What the load-order check left out on the completed servers. */
+	unchecked?: string[];
 	message_id?: string;
 	/** GitHub origin of the uploaded artifact; null when its POM has none. Undefined until resolved. */
 	source?: ArtifactSource | null;
@@ -141,6 +141,13 @@ export class MemoryEventStore implements EventStore {
 	}
 }
 
+/** One sentence per reason, naming the servers it holds for; empty without a refusal. */
+function refusalText(jar: string, refused: Refusal[] = []): string {
+	return [...Map.groupBy(refused, ({ reason }) => reason)]
+		.map(([reason, on]) => `${jar} was not delivered to ${on.map(({ server }) => server).join(", ")}. ${reason}`)
+		.join(" ");
+}
+
 export class ReposiliteWorker {
 	private running = false;
 	constructor(
@@ -187,7 +194,13 @@ export class ReposiliteWorker {
 						job,
 						"failure",
 						// The refusal comes first: a tracked push shows only the first 600 characters.
-						`${job.refused ? `The JAR ${job.refused} ` : ""}Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.${unreadNote(job.unread ?? [], job.payload.path.split("/").at(-1)!)}`,
+						[
+							refusalText(`\`${job.payload.path}\``, job.refused),
+							`Automatic deployment failed for \`${job.payload.path}\` after ${attempts} attempts. ${job.completed.length} server(s) completed. Check the bot logs before retrying.`,
+							...(job.unchecked ?? []),
+						]
+							.filter(Boolean)
+							.join(" "),
 					);
 				}
 			} else if (job.notified) {
@@ -256,9 +269,9 @@ export class ReposiliteWorker {
 		}
 		const subject = await this.subject(job);
 		const failures: string[] = [];
-		/** Servers that refuse the jar, by reason. Not retried: a waiting job would hold back the push that repairs it. */
-		const refused = new Map<string, string[]>();
-		const unread = new Set<string>(job.unread);
+		// Not retried by itself: a waiting job would hold back the push that repairs the loop.
+		const refused: Refusal[] = [];
+		const unchecked = new Set<string>(job.unchecked);
 		for (const server of job.targets) {
 			if (job.completed.includes(server.identifier)) continue;
 			const release = acquireDeploymentLock(server.identifier);
@@ -272,37 +285,45 @@ export class ReposiliteWorker {
 					deployed = await service.deploy(server.identifier, uploaded.id, { version: uploaded.version, scope: server.scope });
 				} catch (error) {
 					if (error instanceof LoadLoopError) {
-						refused.set(error.reason, [...(refused.get(error.reason) ?? []), server.name]);
+						refused.push({ server: server.name, reason: error.reason });
 						continue;
 					}
 					failures.push(`${server.name}: ${error instanceof Error ? error.message : "Unexpected error"}`);
 					continue;
 				}
-				for (const name of deployed.unread) unread.add(name);
+				if (deployed.unchecked) unchecked.add(deployed.unchecked);
 				try {
 					await service.announceUpdate(server.identifier, { ...deployed, subject });
 				} catch {
 					console.error(`Reposilite: update announcement failed for ${server.name}; deployment processing continues`);
 				}
 				job.completed.push(server.identifier);
-				await this.store.update(job.id, { completed: job.completed, unread: [...unread] });
+				await this.store.update(job.id, { completed: job.completed, unchecked: [...unchecked] });
 			} finally {
 				release();
 			}
 		}
-		const reasons = [...refused].map(([reason, servers]) => `was not delivered to ${servers.join(", ")}: ${reason}`).join(" It ");
-		if (reasons !== (job.refused ?? "")) {
-			job.refused = reasons;
-			await this.store.update(job.id, { refused: reasons });
+		if (refused.length || job.refused?.length) {
+			job.refused = refused;
+			await this.store.update(job.id, { refused });
 		}
 		if (failures.length) throw new Error(failures.join("; "));
-		if (refused.size) {
-			await this.store.update(job.id, { status: "refused", last_error: reasons });
+		const name = `**${uploaded.id}** \`${uploaded.version}\``;
+		if (refused.length) {
+			const text = refusalText(name, refused);
+			await this.store.update(job.id, { status: "refused", last_error: text });
 			const delivered = job.targets.filter((server) => job.completed.includes(server.identifier)).map((server) => server.name);
 			await this.report(
 				job,
 				"failure",
-				`**${uploaded.id}** \`${uploaded.version}\` ${reasons}${delivered.length ? ` It was uploaded to ${delivered.join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}` : ""} Push the fix, or run \`/plugins update\` once another plugin's fix is delivered.`,
+				[
+					text,
+					delivered.length ? `It was uploaded to ${delivered.join(", ")}.` : "",
+					...unchecked,
+					"Push the fix, or run `/plugins update` once another plugin's fix is delivered.",
+				]
+					.filter(Boolean)
+					.join(" "),
 			);
 			return;
 		}
@@ -311,7 +332,7 @@ export class ReposiliteWorker {
 			job,
 			job.targets.length ? "success" : "skipped",
 			job.targets.length
-				? `Uploaded **${uploaded.id}** \`${uploaded.version}\` to ${job.targets.map((server) => server.name).join(", ")}.${unreadNote([...unread], `${uploaded.id}-${uploaded.version}.jar`)}`
+				? [`Uploaded ${name} to ${job.targets.map((server) => server.name).join(", ")}.`, ...unchecked].join(" ")
 				: `Skipped **${uploaded.id}** \`${uploaded.version}\`: no matching servers.`,
 		);
 	}

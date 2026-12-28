@@ -64,7 +64,7 @@ set by the same rules; both run the cases in `load-order-cases.json`, so change 
 
 A refusal names the loop, the link that closes it and the usual fix, for example:
 
-> **sneakyfoo** `2026.12.28-0123456789ab` was not delivered to Dev Main: it closes a plugin
+> **sneakyfoo** `2026.12.28-0123456789ab` was not delivered to Dev Main. It closes a plugin
 > load-order loop: SneakyFoo → SneakyBar → MagicSpells → SneakyFoo (each waits for the next). The
 > closing link is `SneakyBar` with `load: BEFORE` in SneakyFoo's `paper-plugin.yml`. Usual fix:
 > `load: OMIT` with `join-classpath: true` there. Push the fix, or run `/plugins update` once another
@@ -78,8 +78,11 @@ The bot reads only the descriptor out of each JAR on the server, with range requ
 in `share/plugin-descriptors.json`, so a delivery only reads JARs that are new. The first delivery to
 a server reads all of them and may wait for the panel's rate limit. The check takes at most
 five minutes. A JAR that can't be read in that time, or at all, is left out of it: the delivery goes
-through and its message names the JAR. A plugin that won't load because a required plugin is missing
-still counts.
+through and its message names the JAR. A plugin that Paper won't load, because a plugin it requires is
+missing, still counts.
+
+Every request to the panel or Maven that is answered with "too many requests" waits as the answer
+says, for up to three minutes in total.
 
 Events are queued and deduplicated by ID in the table `discord_push_tracking.uploads`
 (see [push tracking](push-tracking.md#storage)), so pending work and progress survive a bot

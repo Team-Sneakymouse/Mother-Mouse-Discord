@@ -54,7 +54,7 @@ test("a jar is refused for a link another plugin declares when only the jar brin
 	assert.equal(closes([], current[2]), undefined);
 	const loop = closes(current, paper("Alpha", { Beta: "BEFORE" }))!;
 	assert.deepEqual(loop.plugins, ["Magic", "Alpha", "Beta"]);
-	assert.match(explainLoop(loop), /The closing link is `softdepend: Alpha` in Magic's `plugin\.yml`\. `plugin\.yml` can't give class access without order/);
+	assert.match(explainLoop(loop), /The closing link is `softdepend: Alpha` in Magic's `plugin\.yml`\. `plugin\.yml` can't leave the order out/);
 });
 
 test("staged jars replace installed plugins of their name and are ignored without one", () => {
@@ -69,7 +69,7 @@ test("the explanation names the loop, the closing link and the fix; long loops a
 	const loop = closes([paper("Beta", { Gamma: "BEFORE" }), paper("Gamma", { Alpha: "BEFORE" })], paper("Alpha", { Beta: "BEFORE" }))!;
 	assert.equal(
 		explainLoop(loop),
-		"it closes a plugin load-order loop: Alpha → Beta → Gamma → Alpha (each waits for the next). The closing link is `Beta` with `load: BEFORE` in Alpha's `paper-plugin.yml`. Usual fix: `load: OMIT` with `join-classpath: true` there.",
+		"It closes a plugin load-order loop: Alpha → Beta → Gamma → Alpha (each waits for the next). The closing link is `Beta` with `load: BEFORE` in Alpha's `paper-plugin.yml`. Usual fix: `load: OMIT` with `join-classpath: true` there.",
 	);
 	assert.equal(describeLoop([..."ABCDEFGHIJKL"]), "A → B → C → D → E → … 4 more … → J → K → L → A");
 });
