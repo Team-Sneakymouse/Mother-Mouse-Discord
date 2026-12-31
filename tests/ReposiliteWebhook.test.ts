@@ -5,7 +5,6 @@ import express from "express";
 import type { Client } from "discord.js";
 import {
 	createDevUpdateNotifier,
-	DEV_UPDATE_THREAD,
 	DEV_SCOPE,
 	type EventStore,
 	RESOURCEBUILDER_PLUGINS,
@@ -16,6 +15,7 @@ import {
 	uploadedArtifact,
 	type WebhookJob,
 } from "../src/ReposiliteWebhook.ts";
+import { DEV_UPDATE_THREAD } from "../src/utils/DevUpdateThread.ts";
 import { LoadLoopError, PluginDeployment } from "../src/utils/PluginDeployment.ts";
 import { acquireDeploymentLock } from "../src/utils/DeploymentLock.ts";
 

@@ -5,6 +5,7 @@ import express, { type Express } from "express";
 import { z } from "zod";
 import { createGithubApi } from "./GithubPrStatus.js";
 import { acquireDeploymentLock } from "./utils/DeploymentLock.js";
+import { devUpdateThread } from "./utils/DevUpdateThread.js";
 import {
 	type Artifact,
 	type ArtifactSource,
@@ -17,7 +18,6 @@ import {
 } from "./utils/PluginDeployment.js";
 import { storedDescriptors } from "./utils/PluginDescriptors.js";
 
-export const DEV_UPDATE_THREAD = "1561330944395313255";
 export const DEV_SCOPE = ["Lords of Minecraft", "Dev Server"];
 export const RESOURCEBUILDER_SCOPE = ["Lords of Minecraft", "Resource Builder"];
 /** Resource builders only receive these Paper plugins (exact artifact IDs). */
@@ -372,9 +372,7 @@ export class ReposiliteWorker {
 
 export function createDevUpdateNotifier(client: Client, store: EventStore) {
 	return async (content: string, job: WebhookJob): Promise<void> => {
-		const thread = await client.channels.fetch(DEV_UPDATE_THREAD);
-		if (!thread?.isThread() || !thread.isSendable()) throw new Error("Dev update thread is unavailable");
-		if (thread.archived) await thread.setArchived(false);
+		const thread = await devUpdateThread(client);
 		const payload = { content, allowedMentions: { parse: [] as const }, flags: MessageFlags.SuppressEmbeds as const };
 		if (job.message_id) {
 			try {

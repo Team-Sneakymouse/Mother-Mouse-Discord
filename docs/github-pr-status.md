@@ -21,10 +21,12 @@ missed runs while offline. No LLM or external/Hermes cron is involved.
 - The bot enumerates every repository GitHub exposes to that token, including
   private repositories, then all open PRs, including drafts. Token/account access
   determines coverage: repositories hidden from the token cannot be detected.
-- Discord destination: **808030927937994772**. The bot needs View Channel, Send
-  Messages and Read Message History there. **Private repository names, PR titles,
-  authors and links will be visible to everyone who can read that channel**; ensure
-  this audience is intended.
+- Discord destinations: the digest and new issue alerts go to **808030927937994772**,
+  new PR alerts to the [dev update thread](https://discord.com/channels/391355330241757205/1561330944395313255)
+  (**1561330944395313255**). The bot needs View Channel, Send Messages (in Threads)
+  and Read Message History there. **Private repository names, PR titles, authors and
+  links will be visible to everyone who can read them**; ensure this audience is
+  intended.
 
 ## Behavior and failures
 
@@ -67,8 +69,9 @@ already merged) are reported privately to the clicker and leave the message unch
 ## Automatic updates
 
 GitHub events keep the PR rows in digests and new PR alerts current. An event looks
-through the channel's latest 100 messages (no message IDs are stored) and updates the
-row of that PR in each of them; older messages stay as they are.
+through the latest 100 messages of the digest channel and the latest 500 of the dev
+update thread, where every push posts a message too (no message IDs are stored), and
+updates the row of that PR in each of them; older messages stay as they are.
 
 | Event | Effect on the row |
 |---|---|
@@ -126,7 +129,7 @@ comments** and **Statuses** events enabled.
 ## New PR alerts
 
 When a PR is opened in any Team-Sneakymouse repository, the bot posts a single-PR
-message in the same channel: **New pull request in <repo>** followed by the same row
+message in the dev update thread: **New pull request in <repo>** followed by the same row
 as in the digest (link, title, author, Merge or Open draft button). Only the
 `opened` action is announced; other actions at most update existing messages. PRs
 opened by Dependabot (`dependabot[bot]`) are not announced; they still appear in the
@@ -142,7 +145,7 @@ never posts twice. If posting to Discord fails, the delivery is released and ret
 ## New issue alerts
 
 When an issue is opened in any Team-Sneakymouse repository, the bot posts a card in
-the same channel: a green container with the repository, `#number · title`, the
+the digest channel: a green container with the repository, `#number · title`, the
 author (with their GitHub avatar), up to five labels, the start of the description
 as a quote, and an **Open issue** link button. The refresh command does not apply to
 it. Only the `opened` action is announced.

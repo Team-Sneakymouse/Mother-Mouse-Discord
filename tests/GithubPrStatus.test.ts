@@ -23,6 +23,9 @@ import GithubPrStatus, {
 	reviewStatusAlert,
 	reviewVerdict,
 } from "../src/GithubPrStatus.ts";
+import { DEV_UPDATE_THREAD } from "../src/utils/DevUpdateThread.ts";
+
+const PR_CHANNEL = "808030927937994772";
 
 test("real HTTP authentication, rate-limit, server and timeout failures are logged without posting or leaking credentials", async () => {
 	let status = 401;
@@ -629,10 +632,16 @@ const pullRequestEvent = (action: string, overrides: Record<string, unknown> = {
 	...overrides,
 });
 
-test("pull request alerts announce only newly opened PRs, in the PR channel, with a Merge button", async () => {
+test("pull request alerts announce only newly opened PRs, in the dev update thread, with a Merge button", async () => {
 	const sent: { channel: string; message: unknown }[] = [];
 	const client = {
-		channels: { fetch: async (id: string) => ({ isSendable: () => true, send: async (message: unknown) => sent.push({ channel: id, message }) }) },
+		channels: {
+			fetch: async (id: string) => ({
+				isThread: () => true,
+				isSendable: () => true,
+				send: async (message: unknown) => sent.push({ channel: id, message }),
+			}),
+		},
 	};
 	const alert = pullRequestAlert(client as never, { get: async () => assert.fail("announcing needs no lookup") });
 	for (const action of ["labeled", "assigned"]) assert.equal(alert(pullRequestEvent(action)), undefined);
@@ -645,7 +654,7 @@ test("pull request alerts announce only newly opened PRs, in the PR channel, wit
 	assert.equal(sent.length, 0, "Nothing is posted until the delivery is claimed");
 	await pending?.send();
 	assert.equal(sent.length, 1);
-	assert.equal(sent[0].channel, "808030927937994772");
+	assert.equal(sent[0].channel, DEV_UPDATE_THREAD);
 	const { texts, buttons } = inspect(sent[0].message);
 	assert.equal(texts[0], "**New pull request in Team-Sneakymouse/SneakyMail**");
 	assert.ok(texts[1].startsWith("[#7](https://github.com/Team-Sneakymouse/SneakyMail/pull/7) "));
@@ -668,10 +677,17 @@ test("the refresh command works on pull request alerts", async () => {
 	assert.equal(inspect(JSON.parse(calls[1].slice("edit:".length))).buttons[0].label, "Closed by gh");
 });
 
-/** A PR channel holding real wire-format messages, and a GitHub API serving one mutable PR. */
+/** The PR channel and the dev update thread, holding real wire-format messages, and a GitHub API serving one mutable PR. */
 function liveChannel(number: number) {
 	type Wire = { id?: number; [key: string]: unknown };
-	const messages: { id: string; author: { id: string }; components: { toJSON(): unknown }[]; edits: number; edit(payload: unknown): Promise<void> }[] = [];
+	const messages: {
+		id: string;
+		channel: string;
+		author: { id: string };
+		components: { toJSON(): unknown }[];
+		edits: number;
+		edit(payload: unknown): Promise<void>;
+	}[] = [];
 	// Discord assigns every component an id and returns it with the message.
 	const receive = (payload: unknown) => {
 		let next = 1;
@@ -684,9 +700,10 @@ function liveChannel(number: number) {
 		const components = assign(JSON.parse(JSON.stringify((payload as { components: unknown }).components))) as unknown[];
 		return components.map((component) => ({ toJSON: () => component }));
 	};
-	const post = (payload: unknown, author = "bot") => {
+	const post = (payload: unknown, author = "bot", channel = DEV_UPDATE_THREAD) => {
 		const message = {
 			id: String(messages.length + 1),
+			channel,
 			author: { id: author },
 			components: receive(payload),
 			edits: 0,
@@ -702,11 +719,22 @@ function liveChannel(number: number) {
 		user: { id: "bot" },
 		channels: {
 			fetch: async (id: string) => {
-				assert.equal(id, "808030927937994772");
+				assert.ok([PR_CHANNEL, DEV_UPDATE_THREAD].includes(id));
 				return {
+					isThread: () => id === DEV_UPDATE_THREAD,
 					isSendable: () => true,
-					send: async (payload: unknown) => post(payload),
-					messages: { fetch: async () => new Map([...messages].reverse().map((message) => [message.id, message])) },
+					send: async (payload: unknown) => post(payload, "bot", id),
+					messages: {
+						fetch: async ({ limit, before }: { limit: number; before?: string }) => {
+							const older = messages.filter((message) => message.channel === id && (!before || Number(message.id) < Number(before)));
+							return new Map(
+								older
+									.reverse()
+									.slice(0, limit)
+									.map((message) => [message.id, message]),
+							);
+						},
+					},
 				};
 			},
 		},
@@ -738,7 +766,7 @@ test("pull request events update every message showing that PR and leave other r
 	const pull = { repository: "Team-Sneakymouse/a", ...pr(41), draft: false };
 	const other = { repository: "Team-Sneakymouse/a", ...pr(40), draft: false };
 	post(formatPullRequestAlert(pull)); // 0
-	post(formatDigest([other, pull])[0]); // 1
+	post(formatDigest([other, pull])[0], "bot", PR_CHANNEL); // 1
 	post(formatPullRequestAlert(other)); // 2
 	post(formatPullRequestAlert(pull), "someone else"); // 3
 	const alert = pullRequestAlert(client, api);
@@ -771,6 +799,15 @@ test("pull request events update every message showing that PR and leave other r
 		messages.map((message) => message.edits),
 		[3, 3, 0, 0],
 	);
+});
+
+test("an alert is still updated after many pushes were posted below it in the thread", async () => {
+	const { client, api, live, post, event, row } = liveChannel(47);
+	post(formatPullRequestAlert({ repository: "Team-Sneakymouse/a", ...pr(47), draft: false }));
+	for (let push = 0; push < 250; push++) post({ components: [] });
+	live.state = "closed";
+	await pullRequestAlert(client, api)(event("closed"))?.send();
+	assert.equal(row(0).button.label, "Closed by gh-closer");
 });
 
 const marker = (verdict: string, head: string | null = "abc123", v: unknown = 1) =>

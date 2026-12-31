@@ -13,6 +13,7 @@ import {
 	ContainerBuilder,
 	ContextMenuCommandBuilder,
 	escapeMarkdown,
+	type Message,
 	type MessageContextMenuCommandInteraction,
 	type MessageCreateOptions,
 	MessageFlags,
@@ -24,6 +25,7 @@ import {
 	ThumbnailBuilder,
 } from "discord.js";
 import { z } from "zod";
+import { devUpdateThread } from "./utils/DevUpdateThread.js";
 
 const REFRESH_COMMAND = "Refresh PR status";
 export const data = [new ContextMenuCommandBuilder().setType(ApplicationCommandType.Message).setName(REFRESH_COMMAND)];
@@ -69,6 +71,7 @@ export default function GithubPrStatus(client: Client, token = process.env.GITHU
 	return job;
 }
 
+/** Holds the daily digest and issue alerts. New PR alerts go to the dev update thread. */
 const PR_CHANNEL = "808030927937994772";
 
 async function prChannel(client: Client) {
@@ -314,7 +317,7 @@ export function pullRequestAlert(client: Client, api: { get: GithubGet }) {
 		// Dependabot PRs still appear in the daily digest; they are just not announced one by one.
 		if (event.action !== "opened" || pull.user?.login === "dependabot[bot]") return;
 		// Formatted when posted, so a review that started meanwhile already blocks the button.
-		return { send: () => oneAtATime(() => sendToPrChannel(client, formatPullRequestAlert(pull))) };
+		return { send: () => oneAtATime(async () => (await devUpdateThread(client)).send(formatPullRequestAlert(pull))) };
 	};
 }
 
@@ -678,7 +681,24 @@ function isDigest(components: readonly unknown[]): boolean {
 	return first?.type === 10 && typeof first.content === "string" && (first.content.startsWith(DIGEST_HEADER) || first.content.startsWith(ALERT_HEADER));
 }
 
-/** Bring every row of one PR in the channel's latest 100 messages up to date with GitHub. */
+type History = { messages: { fetch(options: { limit: number; before?: string }): Promise<ReadonlyMap<string, Message>> } };
+
+/** The latest messages, newest first. Discord returns at most 100 per request. */
+async function latestMessages(channel: History, count: number): Promise<Message[]> {
+	const result: Message[] = [];
+	while (result.length < count) {
+		const page = [...(await channel.messages.fetch({ limit: 100, before: result.at(-1)?.id })).values()];
+		result.push(...page);
+		if (page.length < 100) break;
+	}
+	return result;
+}
+
+const DIGEST_HISTORY = 100;
+// Every push posts a message in the thread too, so a PR's alert moves up quickly.
+const ALERT_HISTORY = 500;
+
+/** Bring every row of one PR in recent digests and alerts up to date with GitHub. */
 export function updatePullRows(client: Client, api: { get: GithubGet }, pull: PullRef): Promise<void> {
 	return oneAtATime(async () => {
 		const key = pullKey(pull);
@@ -686,8 +706,11 @@ export function updatePullRows(client: Client, api: { get: GithubGet }, pull: Pu
 			const row = rowPull(component);
 			return !!row && pullKey(row) === key && !isMergedButton((component as Section).accessory);
 		};
-		const history = await (await prChannel(client)).messages.fetch({ limit: 100 });
-		const targets = [...history.values()]
+		const history = [
+			...(await latestMessages(await prChannel(client), DIGEST_HISTORY)),
+			...(await latestMessages(await devUpdateThread(client), ALERT_HISTORY)),
+		];
+		const targets = history
 			.filter((message) => message.author.id === client.user?.id)
 			.map((message) => ({ message, components: message.components.map((component) => component.toJSON()) }))
 			.filter(({ components }) => isDigest(components) && components.some(isLiveRow));

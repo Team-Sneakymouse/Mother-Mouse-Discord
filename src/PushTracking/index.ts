@@ -3,7 +3,8 @@ import { type Client, ContainerBuilder, MessageFlags, SeparatorBuilder, Separato
 import type { Express } from "express";
 import { z } from "zod";
 import { createGithubApi } from "../GithubPrStatus.js";
-import { DEV_UPDATE_THREAD, type EventStore } from "../ReposiliteWebhook.js";
+import type { EventStore } from "../ReposiliteWebhook.js";
+import { DEV_UPDATE_THREAD, devUpdateThread } from "../utils/DevUpdateThread.js";
 import type { ArtifactSource } from "../utils/PluginDeployment.js";
 import { migrate, PostgresPushStore } from "./postgres.js";
 import type { PushMessage } from "./render.js";
@@ -18,12 +19,7 @@ const RECOVER_MS = 2 * 60_000;
 export const SELF = { repo: "Team-Sneakymouse/Mother-Mouse-Discord", container: "mother-mouse-discord" };
 
 export function threadSink(client: Client, threadId = DEV_UPDATE_THREAD): MessageSink {
-	const thread = async () => {
-		const channel = await client.channels.fetch(threadId);
-		if (!channel?.isThread() || !channel.isSendable()) throw new Error("Dev update thread is unavailable");
-		if (channel.archived) await channel.setArchived(false);
-		return channel;
-	};
+	const thread = () => devUpdateThread(client, threadId);
 	const payload = ({ color, sections }: PushMessage) => {
 		const container = new ContainerBuilder().setAccentColor(color);
 		sections.forEach((text, index) => {
